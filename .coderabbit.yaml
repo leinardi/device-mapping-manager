@@ -1,0 +1,61 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit's review settings for this repository (docs.coderabbit.ai/reference/configuration).
+# The review rules themselves are not repeated here: CodeRabbit reads AGENTS.md and the skills
+# under .agents/skills/ as code guidelines by default. This file only says what not to review and
+# which of its linters to leave to the commit hooks.
+language: en-US
+
+reviews:
+  profile: chill
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    # Dependency bumps are checked by CI: the build, the tests, cargo-deny, the image suites and
+    # the documentation build.
+    ignore_usernames:
+      - dependabot[bot]
+
+  # Never hand-edited: fetched from make-common, locked, or frozen captures of the 1.x Go code
+  # (AGENTS.md, docs/internal/rust-port.md).
+  path_filters:
+    - "!.mk/.mk-common-version"
+    - "!.mk/docker.mk"
+    - "!.mk/help.mk"
+    - "!.mk/image.mk"
+    - "!.mk/password.mk"
+    - "!.mk/pre-commit.mk"
+    - "!.mk/rust-release.mk"
+    - "!.mk/rust.mk"
+    - "!.mk/zensical.mk"
+    - "!scripts/bootstrap-mk-common.sh"
+    - "!Cargo.lock"
+    - "!tools/docs/uv.lock"
+    - "!tests/testdata/devfilter/*.{orig,reloaded,wrapped}"
+    - "!tests/testdata/devfilter/golden.json"
+    - "!tests/testdata/devfilter/asm.tsv"
+    - "!tests/testdata/docker/daemon.jsonl"
+    - "!tests/testdata/parity/go-*.txt"
+    - "!testenv/testdata/go_dash_help.*"
+
+  # The commit hooks and CI already run these, with the repository's own configuration.
+  tools:
+    actionlint:
+      enabled: false
+    checkmake:
+      enabled: false
+    clippy:
+      enabled: false
+    markdownlint:
+      enabled: false
+    shellcheck:
+      enabled: false
+    yamllint:
+      enabled: false
+
+chat:
+  art: false
