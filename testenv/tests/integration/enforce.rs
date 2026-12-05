@@ -237,13 +237,17 @@ pub async fn hotplug_follows_device_nodes(test: TestHandle) -> TestResult {
     let (kind, major, minor) = node_numbers(&test, &device)?;
 
     let helper = start_dev_helper(&test).await?;
-    let dir = format!("/dev/sda-it-{}", std::process::id());
-    run_in(&test, &helper, &["mkdir", &dir], "create the bind source").await?;
+    // Named after the run, so no other run (or earlier leak) owns it; the cleanup is registered
+    // before the mkdir, which can create the directory and still report a failure.
+    let dir = format!("/dev/sda-it-{}", suite().env_id);
     let (cleanup_test, cleanup_helper, cleanup_dir) = (test.clone(), helper.clone(), dir.clone());
     // The test's context is cancelled by the time cleanups run, so the removal runs on one that
-    // is not: a directory left under the host's /dev would outlive the run.
+    // is not, bounded on its own: a directory left under the host's /dev would outlive the run.
     test.cleanup(move || async move {
-        let ctx = cleanup_test.ctx().without_cancel();
+        let ctx = cleanup_test
+            .ctx()
+            .without_cancel()
+            .with_timeout(CLEANUP_TIMEOUT);
         let command = ["rm", "-rf", cleanup_dir.as_str()];
         if let Ok((code, stderr)) = exec_with(&cleanup_test, &ctx, &cleanup_helper, &command).await
             && code != 0
@@ -251,6 +255,7 @@ pub async fn hotplug_follows_device_nodes(test: TestHandle) -> TestResult {
             cleanup_test.fatal(format!("remove {cleanup_dir}: exit {code}: {stderr}"));
         }
     });
+    run_in(&test, &helper, &["mkdir", &dir], "create the bind source").await?;
     let node = format!("{dir}/hot");
     let mknod = ["mknod", node.as_str(), kind, major.as_str(), minor.as_str()];
 
