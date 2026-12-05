@@ -18,6 +18,7 @@
 //! `TestRealDevFS_Openat2Containment` are here, `TestCollect_RealDevNull` with the collection
 //! tests.
 
+use std::cell::Cell;
 use std::os::unix::fs::symlink;
 
 use super::*;
@@ -67,6 +68,102 @@ fn real_dev_fs_openat2_containment() {
     let node = dev.open_beneath("rel").unwrap();
     assert_eq!(node.stat(), Ok(NodeKind::Other));
     assert_eq!(node.resolved(), "/dev/inside");
+}
+
+thread_local! {
+    /// The calls the scripted `openat2` has taken on this thread.
+    static OPENAT2_CALLS: Cell<usize> = const { Cell::new(0) };
+    /// The errno the scripted `openat2` returns, and for how many calls, before it delegates.
+    static OPENAT2_SCRIPT: Cell<(Errno, usize)> = const { Cell::new((Errno::AGAIN, 0)) };
+}
+
+/// An `openat2` that fails its first calls with the scripted errno and then calls the kernel.
+fn scripted_openat2(
+    dir: BorrowedFd<'_>,
+    path: &str,
+    flags: OFlags,
+    mode: Mode,
+    resolve: ResolveFlags,
+) -> Result<OwnedFd, Errno> {
+    let call = OPENAT2_CALLS.get() + 1;
+    OPENAT2_CALLS.set(call);
+    let (errno, failures) = OPENAT2_SCRIPT.get();
+    if call <= failures {
+        return Err(errno);
+    }
+    sys_openat2(dir, path, flags, mode, resolve)
+}
+
+/// A `/dev` holding a regular file and a relative link to it, whose `openat2` fails its first
+/// `failures` calls with `errno`.
+fn scripted_dev(errno: Errno, failures: usize) -> (TempDir, RealDevFs) {
+    OPENAT2_CALLS.set(0);
+    OPENAT2_SCRIPT.set((errno, failures));
+    let root = TempDir::new("sda-test");
+    std::fs::write(root.path().join("file"), b"").unwrap();
+    symlink("file", root.path().join("link")).unwrap();
+    let dev = RealDevFs::open(root.path().to_str().unwrap(), "/sys")
+        .unwrap()
+        .with_openat2(scripted_openat2);
+    (root, dev)
+}
+
+/// Issue #43: a lookup that a concurrent mount or rename races (`EAGAIN`) is retried, and one
+/// that succeeds on the last attempt opens the entry.
+#[test]
+fn real_dev_fs_retries_eagain() {
+    if probe_openat2().is_err() {
+        return;
+    }
+    let (_root, dev) = scripted_dev(Errno::AGAIN, OPENAT2_ATTEMPTS - 1);
+    let node = dev.open_beneath("file").unwrap();
+    assert_eq!(node.stat(), Ok(NodeKind::Other));
+    assert_eq!(OPENAT2_CALLS.get(), OPENAT2_ATTEMPTS);
+}
+
+/// The retry is bounded: an `EAGAIN` on every attempt is the error it was without the retry.
+#[test]
+fn real_dev_fs_gives_up_after_the_attempts() {
+    let (_root, dev) = scripted_dev(Errno::AGAIN, usize::MAX);
+    assert_eq!(
+        dev.open_beneath("file").err().unwrap().to_string(),
+        "openat2 file: Resource temporarily unavailable (os error 11)"
+    );
+    assert_eq!(OPENAT2_CALLS.get(), OPENAT2_ATTEMPTS);
+}
+
+/// An interrupted lookup is retried too.
+#[test]
+fn real_dev_fs_retries_eintr() {
+    if probe_openat2().is_err() {
+        return;
+    }
+    let (_root, dev) = scripted_dev(Errno::INTR, 1);
+    assert!(dev.open_beneath("file").is_ok());
+    assert_eq!(OPENAT2_CALLS.get(), 2);
+}
+
+/// Any other errno is the answer: `EXDEV` (an absolute link, which the rules follow by hand) and
+/// `EACCES` come back from the first call.
+#[test]
+fn real_dev_fs_does_not_retry_other_errnos() {
+    for errno in [Errno::XDEV, Errno::ACCESS] {
+        let (_root, dev) = scripted_dev(errno, usize::MAX);
+        let got = dev.open_beneath("file").err().map(|error| error.errno());
+        assert_eq!(got, Some(errno));
+        assert_eq!(OPENAT2_CALLS.get(), 1, "{errno:?}");
+    }
+}
+
+/// `read_link` opens the link through the same retry.
+#[test]
+fn real_dev_fs_read_link_retries_eagain() {
+    if probe_openat2().is_err() {
+        return;
+    }
+    let (_root, dev) = scripted_dev(Errno::AGAIN, 1);
+    assert_eq!(dev.read_link("link"), Ok("file".to_owned()));
+    assert_eq!(OPENAT2_CALLS.get(), 2);
 }
 
 /// The texts of the real seam's failures, each the output of the Go code failing the same way.

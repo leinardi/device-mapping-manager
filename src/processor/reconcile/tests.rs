@@ -592,8 +592,9 @@ async fn reconcile_opt_in_processes_enabled() {
 async fn reconcile_dev_directory_summary() {
     // The walk of the host's /dev resolves links such as /dev/block/<major>:<minor>, which point
     // to `../<name>`; openat2 with RESOLVE_BENEATH refuses such a `..` step with EAGAIN whenever
-    // a mount or a rename anywhere on the host races it, and the daemon leaves that set
-    // incomplete for its retry. The test retries the same way, on a fresh processor.
+    // a mount or a rename anywhere on the host races it. The daemon retries each lookup itself
+    // (devfs's OPENAT2_ATTEMPTS, proved by its own tests); this outer retry, on a fresh
+    // processor, only covers a host busy enough to use up that bound.
     let mut attempts = 0;
     let env = loop {
         let mut options = Options::new("all", true);
