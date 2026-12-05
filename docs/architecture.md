@@ -214,7 +214,9 @@ and drop the watches it no longer finds.
 **Threading and shutdown.** All inotify I/O and walks run on one blocking worker thread, which
 never waits on the async side: hints go through a one-slot channel with `try_send`, the watch count
 once through a oneshot, and its result is its return value. Shutdown sets a cancel flag, which the
-worker checks every 250 ms, before each directory it opens and for each directory entry it reads.
+worker checks every 250 ms, before each directory it opens and for each directory entry it reads;
+the worker also ends when its hint channel closes, so a supervisor dropped without setting the
+flag does not leave it running.
 
 **Debounce.** Hints are collapsed into one request: 500 ms after the last one, at the latest 2 s
 after the first, so a steady stream of changes still requests a pass every 2 s. Each request
@@ -226,6 +228,15 @@ backoff as the systemd watcher (1 s doubling to 5 min, the first failure a warni
 establish, the first included, logs `watching /dev for device hot-plug` with the `seq` of a
 catch-up request, since changes made while nothing watched were missed. The watcher starts once the
 startup pass has ended.
+
+**Turning it off.** `--watch-devices=false` stops future passes; it revokes nothing. On cgroup v1,
+the record of the exceptions the daemon added to `devices.allow` lives in its memory, and
+`devices.list` cannot tell them from the runtime's baseline, so a restarted daemon cannot revoke an
+exception an earlier one added: a grant for a node removed while no daemon ran (or before a restart
+with the watch off revoked it) stays until the container is recreated. To take such access away,
+let the running daemon revoke it first (remove the node, wait for `device hot-plug pass complete`)
+and restart afterwards, or recreate the container. cgroup v2 has no such gap: the daemon recognises
+its own BPF wrapper by its encoding.
 
 ## Launcher
 
