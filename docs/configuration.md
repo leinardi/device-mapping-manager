@@ -9,7 +9,7 @@ value is set in both places, the CLI flag wins.
 | `--log-format` | `text` | `text`, `json` |
 | `--log-time` | `false` | Include timestamps in log lines (RFC 3339, UTC). Fixed at startup: a reload that changes it is logged and ignored |
 | `--docker-socket` | `/var/run/docker.sock` | Path to the Docker daemon's UNIX socket |
-| `--watch-devices` | `true` | Watch `/dev` with inotify and reconcile every container when device nodes are added or removed under it, so a device plugged in later under a `/dev` bind mount is granted (or revoked) without a container restart. `--watch-devices=false` turns it off. Fixed at startup: a reload that changes it is logged and ignored |
+| `--watch-devices` | `true` | Watch `/dev` with inotify and reconcile every container when device nodes are added or removed under it, so a device plugged in later under a `/dev` bind mount is granted (or revoked) without a container restart. `--watch-devices=false` turns it off. Fixed at startup: a reload that changes it is logged and ignored. See [Device hot-plug](architecture.md#device-hot-plug) |
 | `--dry-run` | `false` | Log the device set each container would get, without reading its `/proc` entry or its cgroup and without writing anything. Not a cleanup path: grants left by a previous live run stay, and a reload can turn it off but not on (see [Config File](#config-file)) |
 | `--policy-mode` | `opt-in` | `opt-in`: only `enable=true` containers. `all`: unless `enable=false`. |
 | `--device-allow` | `""` | Glob for `/dev/...` paths to allow, one glob per flag; repeat the flag for more (not comma-split, unlike the labels). Empty means allow all. |

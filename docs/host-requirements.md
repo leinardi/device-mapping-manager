@@ -74,7 +74,7 @@ runtime's and are not revoked when policy narrows, until the container is
 restarted. cgroup v2 hosts do not have this gap.
 
 Every time the daemon looks at a container (start, unpause, startup, systemd
-reload) it sets the container's grants to the complete set the current
+reload, `SIGHUP`, device hot-plug) it sets the container's grants to the complete set the current
 configuration allows, including none at all. A container that policy disables
 or does not opt in, one with invalid labels, and one where any mounted device
 cannot be resolved all get the empty set, so an earlier grant is revoked rather
@@ -93,6 +93,16 @@ A running container found in another cgroup than the one it was granted in
 (systemd inside the container moving its processes into a child cgroup, for
 example) loses the grants in the previous cgroup before it is granted in the
 new one, since a grant on a parent cgroup applies to every cgroup below it.
+
+The device hot-plug watch (`--watch-devices`, on by default) uses one inotify
+instance and one watch per directory of the host's devtmpfs, at most 1024. The
+daemon runs as host uid 0, so they count against the limits every root process
+on the host shares: `fs.inotify.max_user_instances` and
+`fs.inotify.max_user_watches`. With the instances exhausted the watch is
+unavailable; with the watches exhausted it is incomplete; either way the
+daemon warns and requests a pass every 60 s instead (see
+[Device hot-plug](architecture.md#device-hot-plug)). Raise the limits with
+`sysctl` if other root services use most of them.
 
 The daemon keeps a short history of each container's runs. A `die` or
 `destroy` event revokes the grants of the run it ended (the latest run that

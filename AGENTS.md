@@ -127,13 +127,16 @@ holds the mode, label parsing and the glob predicates (`Global::denied`, `Global
 
 `daemon::run` subscribes to Docker events (`start`, `unpause`, `die`, `destroy`) **before** the
 first pass, starts the coordinator, requests the startup pass, starts the systemd reload watcher
-(`systemd::supervise`) on its own task, then consumes events (`listen_events` →
-`consume_events` in `events.rs`, reconnecting with `MIN_BACKOFF`/`MAX_BACKOFF` backoff). The
-`Coordinator` (`coordinator.rs`) is the single owner of reconciliation passes: startup, `SIGHUP`
-and systemd reloads only request one; it retries failed containers with backoff, reserves each
-container so concurrent work coalesces, sweeps the lifecycle history, and owns the `processed`
-dedup (entries expire after `PROCESSED_TTL`) that skips start events an enumeration already
-covered. Every reconcile goes through `process_one` for metrics and logging.
+(`systemd::supervise`) on its own task and, once the first pass has ended, the `/dev` hot-plug
+watcher (`hotplug::supervise`, unless `--watch-devices=false`), then consumes events
+(`listen_events` → `consume_events` in `events.rs`, reconnecting with `MIN_BACKOFF`/`MAX_BACKOFF`
+backoff). The `Coordinator` (`coordinator.rs`) is the single owner of reconciliation passes:
+startup, `SIGHUP`, systemd reloads and `/dev` hot-plug (`request_hotplug`: no new epoch, and a
+sequenced "device hot-plug pass complete" once the containers it listed have settled) only request
+one; it retries failed containers with backoff, reserves each container so concurrent work
+coalesces, sweeps the lifecycle history, and owns the `processed` dedup (entries expire after
+`PROCESSED_TTL`) that skips start events an enumeration already covered. Every reconcile goes
+through `process_one` for metrics and logging.
 
 **3. Reconcile (`src/processor/`)**
 
@@ -168,8 +171,8 @@ old `sh` wrapper (`stale.rs`), then creates the daemon from `daemon_spec` (`spec
 registers the wait for `removed`, starts it and supervises it. Its Engine calls are the project's
 only Docker writes (`engine.rs`). Stops go by container ID and share one 20 s shutdown budget.
 
-**Glue (`src/docker/`, `src/systemd.rs`, `src/metrics/`, `src/server.rs`, `src/version.rs`, and
-the rust-common crates)**
+**Glue (`src/docker/`, `src/systemd.rs`, `src/hotplug.rs`, `src/metrics/`, `src/server.rs`,
+`src/version.rs`, and the rust-common crates)**
 
 - `docker` — the daemon's read-only `DockerApi` (ping, list, inspect, events: `GET` plus one
   `GET /_ping`) and its types on docker-client's bollard client, over the configured unix socket
@@ -184,6 +187,11 @@ the rust-common crates)**
   transactions run under `logging::inherit`, so they log where their caller does. Tests capture
   with `test_support::capture_logs` (`tracing_setup::testing::Capture` under a scoped default),
   never a global subscriber.
+- `hotplug` — the `/dev` watch (Q19): inotify on the devtmpfs from one blocking worker, every
+  directory opened by its `/dev`-relative path with `openat2` beneath one pinned descriptor (no
+  symlinks, no mounts) and watched through `/proc/self/fd`; debounced changes, each establish and a
+  60 s fallback while coverage is incomplete request a pass. An event is only a hint: the pass
+  decides access through the one reconcile path.
 - `systemd` — D-Bus `Reloading` signal watcher (zbus). Triggers re-apply on the **completion** edge
   only (signal body `active=false`). The start edge (`true`) is mid-reload and races the cgroup
   wipe. Degrades to retrying in the background when D-Bus is unreachable.

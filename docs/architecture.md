@@ -24,10 +24,12 @@ flowchart TD
         subscribe["subscribe (events, since=now)<br>before the listing"]
         coord["<b>Coordinator::run</b> (one task)<br>passes: list running containers, reconcile each<br>(startup, SIGHUP via publish_and_reconcile, systemd reload)<br>retries with backoff, lifecycle sweep"]
         systemd["<b>systemd::supervise</b> (D-Bus, own task)<br>requests a pass per subscription and per reload"]
+        hotplug["<b>hotplug::supervise</b> (inotify on /dev, blocking worker)<br>requests a pass per debounced change, establish and fallback tick"]
         listen["listen_events → consume_events<br>(reconnect loop)"]
         handle["Coordinator::handle_event"]
         subscribe --> listen --> handle
         systemd -. pass request .-> coord
+        hotplug -. hot-plug pass request .-> coord
     end
 
     subgraph processor["src/processor"]
@@ -84,6 +86,16 @@ while a pass runs makes that pass stop after its current container and start aga
 request. Containers whose reconcile failed are retried with backoff
 (`sda_reconcile_pending_containers`); `sda_reload_incomplete` is 1 until a pass for the latest
 request has visited every running container, and `config reload complete` is logged when it has.
+The retries, the prune of the dedup map and the lifecycle sweep that come due also run between two
+passes, so requests that keep arriving while each pass runs cannot starve them.
+
+The device hot-plug watcher requests passes with `request_hotplug`, which adds no new config
+request: such a pass runs under the latest one, and announces no reload. Each hot-plug request has
+a sequence (`seq`); a pass that takes requests records the containers it lists, and once every one
+of them has been reconciled successfully after the list, or is gone, the coordinator logs
+`device hot-plug pass complete` with the highest `seq` it covers and the reasons (`change`,
+`catchup`, `fallback`). A container whose apply keeps failing holds back only the passes that
+listed it. Requests made while a pass runs coalesce into one trailing pass.
 
 Events go through the coordinator too (`Coordinator::handle_event`). Every reconcile or cleanup of a
 container first reserves it, so work requested for a container that is already being handled
@@ -153,6 +165,63 @@ to 5 min, which starts over once a subscription has held for 5 min; the first fa
 `Warn`, later ones at `Debug`. Every successful subscription requests a pass, because a reload that
 completed while the watcher was not subscribed, including one during the startup pass, sent a signal
 nobody received.
+
+### Device hot-plug
+
+A container's grants are computed when it is reconciled, and a directory mount such as
+`/dev/bus/usb` is walked at that moment. To grant a device plugged in later (or re-enumerated
+under a new name or minor), and to revoke one that is gone, the daemon watches the host's
+devtmpfs, bind-mounted at `/dev`, with inotify (`src/hotplug.rs`), and requests a pass over
+every container after a change. It is on by default; `--watch-devices=false` (or the key
+`watch-devices: false`) turns it off, and it is fixed at startup ([Configuration](configuration.md)).
+
+**An event is only a hint.** The pass it requests reconciles every container through the one
+reconcile path: the policy, the globs, `openat2` and the fail-closed rules decide access as for any
+other pass. No name read from an event becomes a rule, and none is logged. Removal needs no extra
+code: a reconcile makes the cgroup equal to the complete desired set.
+
+**Coverage.** Watched: every directory on the devtmpfs reachable from `/dev` without crossing a
+mount or following a symlink, at most 16 levels deep and 1024 directories. Other filesystems
+mounted under `/dev` (devpts, `/dev/shm`, mqueue, hugetlbfs) are not watched: they are
+reconciled on start, reload and `SIGHUP` as before. The watch is:
+
+- _unavailable_ until the first walk completes, and whenever no inotify instance is established
+  (initialisation failing and backing off, or a rebuild after an event-queue overflow or a lost
+  `/dev`);
+- _degraded_ when some directory in scope is left unwatched: a watch or an open that fails with
+  anything but "gone" (`ENOSPC` past `fs.inotify.max_user_watches`, `EACCES`), a listing that
+  fails, or the depth or count limit; the daemon warns once per transition (`device hot-plug
+  watch incomplete: part of /dev is not watched; requesting passes periodically`);
+- _full_ only after a walk that left nothing in scope unwatched.
+
+While the watch is not full, a fallback timer requests a pass every 60 s, and while it is degraded
+also asks the watcher to walk everything again, which retries the missing watches. 60 s is the
+interval of the request: when the pass completes still depends on Docker and the coordinator.
+
+**Traversal.** Every directory is opened by its path relative to `/dev` from one pinned `/dev`
+descriptor, with `openat2` under `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`,
+`RESOLVE_NO_MAGICLINKS` and `RESOLVE_NO_XDEV` (and the device resolution's `EAGAIN` retry), and
+must be on `/dev`'s device. The watch is added on the opened inode through `/proc/self/fd`, so a
+path swapped after the check cannot redirect it, and its children are listed from the same
+descriptor. A directory created or moved in is added with its subtree (its listing catches what was
+created before the watch); a directory moved out or renamed makes the watcher walk everything again
+and drop the watches it no longer finds.
+
+**Threading and shutdown.** All inotify I/O and walks run on one blocking worker thread, which
+never waits on the async side: hints go through a one-slot channel with `try_send`, the watch count
+once through a oneshot, and its result is its return value. Shutdown sets a cancel flag, which the
+worker checks every 250 ms, before each directory it opens and for each directory entry it reads.
+
+**Debounce.** Hints are collapsed into one request: 500 ms after the last one, at the latest 2 s
+after the first, so a steady stream of changes still requests a pass every 2 s. Each request
+counts in `sda_hotplug_passes_total`.
+
+**Rebuilds.** An event-queue overflow (events, removals of watches included, were lost) or `/dev`
+itself removed, moved or unmounted ends the watch; the supervisor builds a fresh one with the same
+backoff as the systemd watcher (1 s doubling to 5 min, the first failure a warning). Every
+establish, the first included, logs `watching /dev for device hot-plug` with the `seq` of a
+catch-up request, since changes made while nothing watched were missed. The watcher starts once the
+startup pass has ended.
 
 ## Launcher
 
@@ -312,6 +381,7 @@ counts per-device failures.
 | `src/docker` | The daemon's read-only `DockerApi` on rust-common's `docker-client` (bollard): `GET` only, over the configured unix socket only, each call bounded as a whole; the converted types, the event stream and Go's `CallContext`; `Client::transport`, which hands bollard's client to the launcher's engine alone |
 | `src/metrics`, `src/server.rs`, `src/server` | Prometheus metrics (`Recorder`, with a no-op form) on prometheus-client's registry and OpenMetrics text exposition (Q14); the `/metrics`, `/healthz` and `/readyz` routes as an axum router on service-kit's `http` server (5 s header-read timeout, 30 s write-stall timeout, 5 s drain; Q11) |
 | `src/systemd.rs` | D-Bus watcher for systemd's `Reloading` signal (zbus) |
+| `src/hotplug.rs` | The `/dev` watch: inotify on the devtmpfs from one blocking worker, fd-anchored traversal, debounce, coverage and the fallback timer, and its supervisor ([Device hot-plug](#device-hot-plug)) |
 | `src/task.rs`, `src/version.rs` | Awaiting spawned work to completion; the build's version stamps (`BUILD`, service-kit's `buildinfo!`) |
 | rust-common crates | `tracing-setup`: the `tracing` subscriber (`text` or `json`, reloadable on `SIGHUP`); `clock`: the one wall-clock read behind the injected `Clock` |
 
@@ -404,6 +474,7 @@ Metrics exposed:
 | `sda_last_event_timestamp_seconds` | gauge | — | Unix timestamp of last container processed successfully (event, startup or reload) |
 | `sda_reconcile_pending_containers` | gauge | — | Containers whose last reconcile failed and are retried with backoff |
 | `sda_reload_incomplete` | gauge | — | 1 until a pass for the latest config and trigger has reached every running container, else 0 |
+| `sda_hotplug_passes_total` | counter | — | Passes requested after device nodes changed under `/dev` (not in 1.x, Q19; 0 with `--watch-devices=false`) |
 
 ### No debug server (`--debug-addr`)
 
@@ -448,6 +519,25 @@ level=INFO msg="dry-run: would set device rules" id=abc rules=1
    is not set.
 5. If rules were applied but the container still gets `EACCES`, verify the container is on cgroup v2
    and `BPF_F_ALLOW_MULTI` is supported (kernel ≥ 4.15).
+
+### A device plugged in after the container started stays denied
+
+1. Check that the watch is on and established: `watching /dev for device hot-plug` at startup.
+   Without it, look for `device hot-plug watch unavailable; retrying in the background` and its
+   `error` (`inotify init: Too many open files` means `fs.inotify.max_user_instances` is
+   exhausted), or for `--watch-devices=false` in the command line or `watch-devices: false` in the
+   config file.
+2. `device hot-plug watch incomplete` means part of `/dev` is not watched (often
+   `fs.inotify.max_user_watches`, see [Host requirements](host-requirements.md)); the daemon then
+   requests a pass every 60 s instead, so the device follows within about a minute.
+3. With `--log-level=debug`, each change logs `device hot-plug pass requested` (`reason=change`),
+   and `device hot-plug pass complete` once every container has settled. A marker that never comes
+   means a container's apply keeps failing: its `reconciliation incomplete; retrying` warnings say
+   which.
+4. The node must be on the devtmpfs: nodes under other filesystems mounted in `/dev` (devpts,
+   `/dev/shm`) are not watched and are granted only on the next start, reload or `SIGHUP`.
+5. The pass still applies the policy: a node a glob denies stays denied (see the `EACCES` steps
+   above).
 
 ### Daemon does not re-apply rules after `systemctl daemon-reload`
 
