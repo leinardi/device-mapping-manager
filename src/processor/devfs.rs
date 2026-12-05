@@ -26,7 +26,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
@@ -197,6 +197,30 @@ pub trait DevFs {
     fn walk(&self, base: &str, visit: &mut Visit<'_>);
 }
 
+/// How many times one lookup is attempted while the kernel answers `EAGAIN` or `EINTR`.
+///
+/// `EAGAIN` means a concurrent mount or rename anywhere on the host raced a `..` step of a
+/// lookup under `RESOLVE_BENEATH` (the kernel's mount or rename sequence moved), and openat2(2)
+/// tells the caller to retry; every `/dev/char`, `/dev/block`, `/dev/disk/by-*` and
+/// `/dev/serial/by-*` link takes such a step. `EINTR` is retried too. Each retry starts a fresh
+/// scoped lookup, with no sleep, and the cap limits the work under sustained churn: after it the
+/// lookup fails with the last errno, as it does without the retry.
+const OPENAT2_ATTEMPTS: usize = 8;
+
+/// The `openat2` system call, the seam under [`RealDevFs`]'s lookups.
+type Openat2Fn = fn(BorrowedFd<'_>, &str, OFlags, Mode, ResolveFlags) -> Result<OwnedFd, Errno>;
+
+/// The real `openat2`.
+fn sys_openat2(
+    dir: BorrowedFd<'_>,
+    path: &str,
+    flags: OFlags,
+    mode: Mode,
+    resolve: ResolveFlags,
+) -> Result<OwnedFd, Errno> {
+    rustix::fs::openat2(dir, path, flags, mode, resolve)
+}
+
 /// The production [`DevFs`]: `openat2` beneath a `/dev` descriptor opened once per pass, and
 /// sysfs under `sysfs_root`.
 #[derive(Debug)]
@@ -204,6 +228,7 @@ pub struct RealDevFs {
     dir: String,
     fd: OwnedFd,
     sysfs_root: String,
+    openat2: Openat2Fn,
 }
 
 impl RealDevFs {
@@ -223,21 +248,38 @@ impl RealDevFs {
             dir: dir.to_owned(),
             fd,
             sysfs_root: sysfs_root.to_owned(),
+            openat2: sys_openat2,
         })
+    }
+
+    /// The same `/dev` with `openat2` replaced, so a test can script the kernel's errnos.
+    #[cfg(test)]
+    fn with_openat2(mut self, openat2: Openat2Fn) -> Self {
+        self.openat2 = openat2;
+        self
     }
 
     /// Opens `rel` beneath the `/dev` descriptor with `O_PATH`, which never opens the device
     /// driver. The kernel follows symlinks but refuses, as one atomic lookup, any step that
-    /// leaves `/dev`: an absolute target, `..` past the root, or a magic link.
+    /// leaves `/dev`: an absolute target, `..` past the root, or a magic link. A lookup the
+    /// kernel answers with `EAGAIN` or `EINTR` is tried again, up to [`OPENAT2_ATTEMPTS`] times
+    /// in all, before its errno is the error.
     fn openat2(&self, rel: &str, flags: OFlags) -> Result<OwnedFd, SysError> {
-        rustix::fs::openat2(
-            &self.fd,
-            rel,
-            OFlags::PATH | OFlags::CLOEXEC | flags,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
-        )
-        .map_err(|errno| SysError::new(format!("openat2 {rel}"), errno))
+        let mut attempt = 1;
+        loop {
+            match (self.openat2)(
+                self.fd.as_fd(),
+                rel,
+                OFlags::PATH | OFlags::CLOEXEC | flags,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+            ) {
+                Err(Errno::AGAIN | Errno::INTR) if attempt < OPENAT2_ATTEMPTS => attempt += 1,
+                result => {
+                    return result.map_err(|errno| SysError::new(format!("openat2 {rel}"), errno));
+                }
+            }
+        }
     }
 }
 

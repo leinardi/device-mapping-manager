@@ -256,7 +256,9 @@ not by its name:
 1. The name must be clean (no `..`, `//` or trailing `/`) and under `/dev`; otherwise `Warn`
    `device path resolves outside /dev` (`reason=outside_dev`) and it is skipped.
 2. It is opened with `openat2(O_PATH, RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` beneath the `/dev`
-   descriptor: symlinks are followed, but no step may leave `/dev`. The kernel also refuses an
+   descriptor: symlinks are followed, but no step may leave `/dev`. A lookup the kernel answers
+   with `EAGAIN` (a concurrent mount or rename raced a `..` step) or `EINTR` is tried again, up
+   to 8 attempts in all, before it counts as an `openat2` error. The kernel also refuses an
    absolute symlink back into `/dev` (`EXDEV`); the link itself is then read and, if its target is
    under `/dev`, followed by hand (at most 40 hops). A link that leaves `/dev`
    (`/dev/log -> /run/...`, `/dev/stdin -> /proc/self/fd/0`) is skipped as `outside_dev` (`Warn`
@@ -276,9 +278,10 @@ Candidates are aggregated per device across all of the container's mounts: a dev
 only when it is authorized and no candidate that resolves to it is denied. A deny on one name that
 suppresses an otherwise allowed device is logged at `Info` with `denied_by`.
 
-A candidate whose identity cannot be established (another `openat2` error, `fstat` failure, a
-missing, unreadable or ambiguous `DEVNAME`) and that policy would otherwise grant, and errors
-reading the tree itself during the walk, are per-device errors: each is logged as `Warn`
+A candidate whose identity cannot be established (another `openat2` error, an `EAGAIN` or `EINTR`
+that lasted all 8 attempts, `fstat` failure, a missing, unreadable or ambiguous `DEVNAME`) and
+that policy would otherwise grant, and errors reading the tree itself during the walk, are
+per-device errors: each is logged as `Warn`
 `device rule failed` and counted in `sda_rule_failures_total`, and the container's whole desired set
 becomes empty with a retryable error until every device resolves. A device without a `DEVNAME` that
 its other names already exclude (e.g. `/dev/pts/*` under an allow list that does not name it) is
