@@ -406,14 +406,23 @@ pub(crate) fn run_worker(io: WorkerIo, root: &str, seams: Seams) -> Result<(), E
 
     let mut buffer = vec![0_u8; READ_BUFFER];
     loop {
-        if cancel.load(Ordering::SeqCst) {
+        // A closed hint channel is a supervisor that is gone without setting the flag (its
+        // task aborted): a blocking task cannot be aborted, so the worker ends on its own.
+        if cancel.load(Ordering::SeqCst) || hints.is_closed() {
             return Ok(());
         }
         if resync.swap(false, Ordering::SeqCst) {
+            let was_degraded = tree.degraded;
             if tree.resync(&cancel)? == Walk::Cancelled {
                 return Ok(());
             }
             tree.report(&coverage, &mut warned);
+            // The watches this walk installed see only what changes from now on: a node added
+            // in such a directory before its watch, after the fallback pass visited it, needs
+            // one more pass, and no fallback follows while coverage is full.
+            if was_degraded && !tree.degraded {
+                let _ = hints.try_send(());
+            }
         }
         if !readable(tree.notify.as_fd())? {
             continue;
@@ -854,13 +863,22 @@ impl Tree {
     }
 
     /// Watches the opened directory under `rel`; `None` when a new watch would pass the cap.
+    /// A watched inode under a new name (a renamed directory) keeps its watch at the cap: the
+    /// kernel hands back the watch it has, so the count does not grow.
     fn install(&mut self, rel: &str, fd: &OwnedFd) -> Result<Option<i32>, Errno> {
-        if !self.by_rel.contains_key(rel) && self.watches.len() >= self.seams.max_watches {
-            return Ok(None);
-        }
+        let at_cap = !self.by_rel.contains_key(rel) && self.watches.len() >= self.seams.max_watches;
         // The magic link names the inode the descriptor holds, whatever the path names now.
         let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
         let wd = (self.seams.add_watch)(self.notify.as_fd(), &path, rel, MASK)?;
+        if at_cap && !self.watches.contains_key(&wd) {
+            // A new watch past the cap: take it back. EINVAL: the kernel dropped it already.
+            if let Err(errno) = inotify::remove_watch(&self.notify, wd)
+                && errno != Errno::INVAL
+            {
+                debug!(error = %errno_string(errno.raw_os_error()), "remove a /dev watch past the cap");
+            }
+            return Ok(None);
+        }
         // The same inode under a new name (a rename the walk caught up with).
         if let Some(previous) = self.watches.insert(wd, rel.to_owned())
             && previous != rel

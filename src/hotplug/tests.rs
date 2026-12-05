@@ -605,6 +605,34 @@ fn a_rename_during_the_walk_is_caught_up() {
     assert_eq!(tree.wd("z"), Some(wd), "the same inode, renamed");
 }
 
+/// A watched directory renamed while the tree is at its cap keeps its watch under the new name.
+#[test]
+fn a_rename_at_the_cap_keeps_the_watch() {
+    let dir = TempDir::new("sda-hotplug");
+    mkdirs(dir.path(), &["a"]);
+    let mut tree = tree_at(
+        dir.path(),
+        Seams {
+            max_watches: 2,
+            ..Seams::default()
+        },
+    );
+    tree.resync(&no_cancel()).unwrap();
+    assert!(!tree.degraded());
+    let wd = tree.wd("a").unwrap();
+    fs::rename(dir.path().join("a"), dir.path().join("b")).unwrap();
+    tree.resync(&no_cancel()).unwrap();
+    assert_eq!(tree.watched_dirs(), ["", "b"]);
+    assert_eq!(tree.wd("b"), Some(wd), "the same inode, renamed");
+    assert!(!tree.degraded());
+
+    // A new directory at the cap is still refused, and its watch taken back.
+    mkdirs(dir.path(), &["c"]);
+    tree.resync(&no_cancel()).unwrap();
+    assert_eq!(tree.watched_dirs(), ["", "b"]);
+    assert!(tree.degraded());
+}
+
 /// The cancel flag stops a walk before it opens the next directory.
 #[test]
 fn cancellation_stops_a_walk_between_directories() {
@@ -994,13 +1022,98 @@ async fn moving_the_root_ends_the_worker() {
         hints,
         ready,
     };
+    let stop = Arc::clone(&io.cancel);
     let path = root.to_str().unwrap().to_owned();
-    let worker = tokio::task::spawn_blocking(move || run_worker(io, &path, Seams::default()));
+    let mut worker = tokio::task::spawn_blocking(move || run_worker(io, &path, Seams::default()));
     assert_eq!(ready_receiver.await.unwrap(), 1);
     fs::rename(&root, parent.path().join("moved")).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), worker)
-        .await
-        .expect("the worker ends")
-        .unwrap();
+    let Ok(joined) = tokio::time::timeout(Duration::from_secs(5), &mut worker).await else {
+        // A blocking task cannot be aborted: stop it, so the runtime's drop does not wait on it.
+        stop.store(true, Ordering::SeqCst);
+        let _ = worker.await;
+        panic!("the worker did not end after its root moved");
+    };
+    let result = joined.unwrap();
     assert!(matches!(result, Err(Error::RootGone)), "{result:?}");
+}
+
+#[tokio::test]
+/// A resync that restores full coverage sends one hint: a node made in a directory before its
+/// watch was installed, after the fallback pass visited it, is reconciled by that one pass.
+async fn a_resync_that_restores_full_coverage_hints() {
+    let dir = TempDir::new("sda-hotplug");
+    mkdirs(dir.path(), &["a"]);
+    let blocked = Arc::new(AtomicBool::new(true));
+    let block = Arc::clone(&blocked);
+    let seams = Seams {
+        openat2: Arc::new(move |fd, path, flags, mode, resolve| {
+            if path == "a" && block.load(Ordering::SeqCst) {
+                Err(Errno::ACCESS)
+            } else {
+                sys_openat2(fd, path, flags, mode, resolve)
+            }
+        }),
+        ..Seams::default()
+    };
+    let (hints, mut hint_receiver) = mpsc::channel(1);
+    let (ready, ready_receiver) = oneshot::channel();
+    let io = WorkerIo {
+        cancel: Arc::new(AtomicBool::new(false)),
+        resync: Arc::new(AtomicBool::new(false)),
+        coverage: Arc::new(AtomicU8::new(0)),
+        hints,
+        ready,
+    };
+    let (stop, resync, coverage) = (
+        Arc::clone(&io.cancel),
+        Arc::clone(&io.resync),
+        Arc::clone(&io.coverage),
+    );
+    let path = dir.path().to_str().unwrap().to_owned();
+    let worker = tokio::task::spawn_blocking(move || run_worker(io, &path, seams));
+    assert_eq!(ready_receiver.await.unwrap(), 1, "a is not watched");
+    assert_eq!(Coverage::load(&coverage), Coverage::Degraded);
+
+    // A resync that is still degraded hints nothing.
+    resync.store(true, Ordering::SeqCst);
+    eventually("the resync taken", Duration::from_secs(5), || {
+        !resync.load(Ordering::SeqCst)
+    })
+    .await;
+    let quiet = tokio::time::timeout(Duration::from_millis(300), hint_receiver.recv()).await;
+    assert!(quiet.is_err(), "a degraded resync hinted");
+
+    blocked.store(false, Ordering::SeqCst);
+    resync.store(true, Ordering::SeqCst);
+    let hint = tokio::time::timeout(Duration::from_secs(5), hint_receiver.recv()).await;
+    stop.store(true, Ordering::SeqCst);
+    worker.await.unwrap().unwrap();
+    assert_eq!(hint, Ok(Some(())), "no hint once coverage was full again");
+    assert_eq!(Coverage::load(&coverage), Coverage::Full);
+}
+
+#[tokio::test]
+/// A worker whose supervisor is gone (the hint channel closed) ends without its stop flag.
+async fn a_closed_hint_channel_ends_the_worker() {
+    let dir = TempDir::new("sda-hotplug");
+    let (hints, hint_receiver) = mpsc::channel(1);
+    let (ready, ready_receiver) = oneshot::channel();
+    let io = WorkerIo {
+        cancel: Arc::new(AtomicBool::new(false)),
+        resync: Arc::new(AtomicBool::new(false)),
+        coverage: Arc::new(AtomicU8::new(0)),
+        hints,
+        ready,
+    };
+    let stop = Arc::clone(&io.cancel);
+    let path = dir.path().to_str().unwrap().to_owned();
+    let mut worker = tokio::task::spawn_blocking(move || run_worker(io, &path, Seams::default()));
+    assert_eq!(ready_receiver.await.unwrap(), 1);
+    drop(hint_receiver);
+    let Ok(joined) = tokio::time::timeout(Duration::from_secs(5), &mut worker).await else {
+        stop.store(true, Ordering::SeqCst);
+        let _ = worker.await;
+        panic!("the worker outlived its supervisor");
+    };
+    assert!(joined.unwrap().is_ok());
 }
