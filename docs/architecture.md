@@ -236,11 +236,9 @@ the record of the exceptions the daemon added to `devices.allow` lives in its me
 `devices.list` cannot tell them from the runtime's baseline, so a restarted daemon cannot revoke an
 exception an earlier one added: a grant for a node removed while no daemon ran (or before a restart
 with the watch off revoked it) stays until the container is recreated. When such access has to be
-gone, recreate the container, or read its cgroup's `devices.list` and check that the device's type,
-major and minor no longer appear. The logs are not that evidence: a completion line says the
-containers were reconciled, not that a grant was revoked (a dry-run daemon, or one started after the
-grant, logs it too), and a denied open can come from another control. cgroup v2 has no such gap: the
-daemon recognises its own BPF wrapper by its encoding.
+gone, recreate the container: neither the logs nor a denied open prove a revocation (a dry-run
+daemon, or one started after the grant, logs a completion too, and an open can be denied by another
+control).
 
 ## Launcher
 
