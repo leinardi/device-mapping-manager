@@ -35,7 +35,8 @@ use super::testing::{
     hanging_processor, spawn_event, start_event,
 };
 use super::{
-    Coordinator, Inspected, PROCESSED_TTL, PassOutcome, Reconciler, SWEEP_INTERVAL, Settings,
+    Coordinator, HOTPLUG_SETTLING_CAP, HotplugReason, Inspected, PROCESSED_TTL, PassOutcome,
+    Reasons, Reconciler, SWEEP_INTERVAL, Settings,
 };
 use crate::config::Runtime;
 use crate::daemon::{DOCKER_CALL_TIMEOUT, MIN_BACKOFF};
@@ -155,12 +156,12 @@ async fn older_result_cannot_clear_gauges() {
     let coordinator = &harness.coordinator;
 
     coordinator.request(1);
-    let older = coordinator.current();
+    let older = coordinator.start_reconcile();
     coordinator.settle("c1", older, Some(&FakeError::Failed));
     coordinator.request(2);
 
     coordinator.settle("c1", older, None);
-    coordinator.finish_pass(older);
+    coordinator.finish_pass(older.key);
 
     assert_eq!(harness.state(), (1, true), "after an older result");
     assert!((harness.scalar("sda_reconcile_pending_containers", &[]) - 1.0).abs() < f64::EPSILON);
@@ -170,9 +171,9 @@ async fn older_result_cannot_clear_gauges() {
         "an older result logged completion"
     );
 
-    let newer = coordinator.current();
+    let newer = coordinator.start_reconcile();
     coordinator.settle("c1", newer, None);
-    coordinator.finish_pass(newer);
+    coordinator.finish_pass(newer.key);
 
     assert!(harness.settled());
     assert_eq!(harness.completions(), ["2"]);
@@ -214,9 +215,16 @@ async fn same_generation_triggers_run_trailing_pass() {
 }
 
 /// Requests that keep arriving while every pass runs keep a pass queued at all times, yet the
-/// retries and the lifecycle sweep that come due still run, between two passes.
+/// retries and the lifecycle sweep that come due still run, between two passes: reload requests
+/// and hot-plug requests alike.
 #[tokio::test(start_paused = true)]
 async fn maintenance_is_not_starved_by_continuous_passes() {
+    for hotplug in [false, true] {
+        maintenance_runs_between_passes(hotplug).await;
+    }
+}
+
+async fn maintenance_runs_between_passes(hotplug: bool) {
     let harness = Harness::start(
         FakeDocker::listing(&["c1"]),
         Arc::new(FakeReconciler {
@@ -229,23 +237,31 @@ async fn maintenance_is_not_starved_by_continuous_passes() {
 
     // A pending container outside the list, due for its retry after MIN_BACKOFF.
     coordinator.request(1);
-    let key = coordinator.current();
-    coordinator.settle("p", key, Some(&FakeError::Failed));
+    let failed = coordinator.start_reconcile();
+    coordinator.settle("p", failed, Some(&FakeError::Failed));
 
     let requester = Arc::clone(&coordinator);
     let requests = tokio::spawn(async move {
         loop {
-            requester.request(1);
+            if hotplug {
+                requester.request_hotplug(HotplugReason::Change);
+            } else {
+                requester.request(1);
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
 
     // Each pass reconciles c1 for 5 s while a request arrives every second, so a request is
     // queued whenever a pass ends: maintenance can only run between two passes.
-    eventually("the sweep and the retry", WITHIN, || {
-        harness.reconciler.sweeps.load(Ordering::SeqCst) > 0
-            && harness.seen().iter().any(|id| id == "p")
-    })
+    eventually(
+        &format!("the sweep and the retry (hotplug {hotplug})"),
+        WITHIN,
+        || {
+            harness.reconciler.sweeps.load(Ordering::SeqCst) > 0
+                && harness.seen().iter().any(|id| id == "p")
+        },
+    )
     .await;
     assert!(
         started.elapsed() >= SWEEP_INTERVAL,
@@ -263,6 +279,333 @@ async fn maintenance_is_not_starved_by_continuous_passes() {
         "the passes stopped after the maintenance"
     );
     requests.abort();
+}
+
+/// A running coordinator over the listed containers whose first reconcile waits at the gate.
+fn gated_hotplug_harness(listing: &[&str]) -> Harness {
+    Harness::start(
+        FakeDocker::listing(listing),
+        Arc::new(FakeReconciler::gated()),
+    )
+}
+
+/// A hot-plug pass reconciles every listed container without announcing a reload: no
+/// "config reload complete", no reload-incomplete gauge, the epoch unchanged, and one marker
+/// with the request's sequence.
+#[tokio::test(start_paused = true)]
+async fn hotplug_pass_runs_without_announcing() {
+    let harness = Harness::start(
+        FakeDocker::listing(&["a"]),
+        Arc::new(FakeReconciler::default()),
+    );
+    harness.coordinator.request(1);
+    eventually("the reload", WITHIN, || harness.completions().len() == 1).await;
+    let epoch = harness.epoch();
+    let lists = harness.docker.list_calls();
+
+    let seq = harness.coordinator.request_hotplug(HotplugReason::Change);
+    eventually("the marker", WITHIN, || !harness.markers().is_empty()).await;
+
+    assert_eq!(harness.markers(), [(seq, "change".to_owned())]);
+    assert_eq!(harness.docker.list_calls(), lists + 1);
+    assert_eq!(harness.completions(), ["1"]);
+    assert_eq!(harness.epoch(), epoch);
+    assert!(harness.scalar("sda_reload_incomplete", &[]).abs() < f64::EPSILON);
+    assert!(
+        harness.logs().contains(&format!(
+            "level=DEBUG device hot-plug pass requested reason=change seq={seq}"
+        )),
+        "{}",
+        harness.logs()
+    );
+}
+
+/// A reload pass that no hot-plug request asked for logs no marker.
+#[tokio::test(start_paused = true)]
+async fn reload_pass_logs_no_marker() {
+    let harness = Harness::start(
+        FakeDocker::listing(&["a"]),
+        Arc::new(FakeReconciler::default()),
+    );
+    harness.coordinator.request(1);
+    eventually("the reload", WITHIN, || {
+        harness.completions().len() == 1 && harness.idle()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_mins(2)).await;
+    assert!(harness.markers().is_empty(), "{}", harness.logs());
+}
+
+/// Requests made while a pass runs coalesce into exactly one trailing pass, whose marker carries
+/// the highest sequence.
+#[tokio::test(start_paused = true)]
+async fn hotplug_requests_during_a_pass_coalesce() {
+    let harness = gated_hotplug_harness(&["a"]);
+    let first = harness.coordinator.request_hotplug(HotplugReason::Catchup);
+    harness.reconciler.gate().entered.cancelled().await;
+    harness.coordinator.request_hotplug(HotplugReason::Change);
+    let last = harness.coordinator.request_hotplug(HotplugReason::Change);
+    harness.reconciler.gate().open.cancel();
+
+    eventually("two markers", WITHIN, || harness.markers().len() == 2).await;
+    tokio::time::sleep(Duration::from_mins(2)).await;
+    assert_eq!(
+        harness.markers(),
+        [(first, "catchup".to_owned()), (last, "change".to_owned())]
+    );
+    assert_eq!(
+        harness.docker.list_calls(),
+        2,
+        "the pass and one trailing pass"
+    );
+}
+
+/// A pass superseded by a reload, and a pass whose list failed, hand their hot-plug requests to
+/// the next pass, which logs one marker with the merged reasons.
+#[tokio::test(start_paused = true)]
+async fn hotplug_requests_survive_superseded_and_failed_passes() {
+    let harness = gated_hotplug_harness(&["a", "b"]);
+    harness.coordinator.request_hotplug(HotplugReason::Change);
+    harness.reconciler.gate().entered.cancelled().await;
+    let seq = harness.coordinator.request_hotplug(HotplugReason::Fallback);
+    harness.coordinator.request(2);
+    harness.reconciler.gate().open.cancel();
+
+    eventually("the marker", WITHIN, || !harness.markers().is_empty()).await;
+    tokio::time::sleep(Duration::from_mins(2)).await;
+    assert_eq!(harness.markers(), [(seq, "change,fallback".to_owned())]);
+    assert_eq!(
+        harness.seen(),
+        ["a", "a", "b"],
+        "the superseded pass stopped after a"
+    );
+
+    let docker = FakeDocker {
+        list_failures: AtomicUsize::new(1),
+        ..FakeDocker::listing(&["a"])
+    };
+    let harness = Harness::start(docker, Arc::new(FakeReconciler::default()));
+    let seq = harness.coordinator.request_hotplug(HotplugReason::Catchup);
+    eventually("the marker", WITHIN, || !harness.markers().is_empty()).await;
+    tokio::time::sleep(Duration::from_mins(2)).await;
+    assert_eq!(harness.markers(), [(seq, "catchup".to_owned())]);
+    assert_eq!(
+        harness.docker.list_calls(),
+        2,
+        "the failed list and its retry"
+    );
+}
+
+/// A listed container whose reconcile is queued behind another hold keeps the marker back until
+/// that follow-up reconcile ends.
+#[tokio::test(start_paused = true)]
+async fn reserved_container_defers_the_marker() {
+    let harness = Harness::start(
+        FakeDocker::listing(&["a"]),
+        Arc::new(FakeReconciler::gated()),
+    );
+    let held = spawn_event(&harness.coordinator, start_event("a", harness.now()));
+    harness.reconciler.gate().entered.cancelled().await;
+
+    let seq = harness.coordinator.request_hotplug(HotplugReason::Change);
+    eventually("the pass to end", WITHIN, || harness.settling() == 1).await;
+    assert!(harness.markers().is_empty(), "marker before a's follow-up");
+
+    harness.reconciler.gate().open.cancel();
+    finish(held).await;
+    eventually("the marker", WITHIN, || !harness.markers().is_empty()).await;
+    assert_eq!(harness.markers(), [(seq, "change".to_owned())]);
+    assert_eq!(
+        harness.seen(),
+        ["a", "a"],
+        "the event and the queued follow-up"
+    );
+}
+
+/// Only a reconcile that started after the pass listed the container settles it: the event
+/// reconcile that was running when the pass listed it succeeds, the queued follow-up fails, and
+/// the marker waits for the retry.
+#[tokio::test(start_paused = true)]
+async fn only_a_reconcile_after_the_list_settles_the_marker() {
+    let harness = Harness::start(
+        FakeDocker::listing(&["a"]),
+        Arc::new(FakeReconciler::gated()),
+    );
+    let held = spawn_event(&harness.coordinator, start_event("a", harness.now()));
+    harness.reconciler.gate().entered.cancelled().await;
+
+    let seq = harness.coordinator.request_hotplug(HotplugReason::Change);
+    eventually("the pass to end", WITHIN, || harness.settling() == 1).await;
+    // The event reconcile already passed its failure check: only the follow-up fails.
+    harness.reconciler.set_failures("a", 1);
+    harness.reconciler.gate().open.cancel();
+    finish(held).await;
+
+    assert_eq!(
+        harness.seen(),
+        ["a", "a"],
+        "the event and the failed follow-up"
+    );
+    assert_eq!(harness.state().0, 1, "a is pending");
+    assert!(
+        harness.markers().is_empty(),
+        "a reconcile that began before the list settled the marker"
+    );
+
+    eventually("the marker", WITHIN, || !harness.markers().is_empty()).await;
+    tokio::time::sleep(Duration::from_mins(2)).await;
+    assert_eq!(harness.markers(), [(seq, "change".to_owned())]);
+    assert_eq!(harness.seen(), ["a", "a", "a"]);
+}
+
+/// A listed container that is gone settles the pass, as a success does; a failure does not.
+#[tokio::test(start_paused = true)]
+async fn gone_container_settles_the_marker() {
+    let harness = Harness::new(FakeDocker::default(), Arc::new(FakeReconciler::default()));
+    let coordinator = &harness.coordinator;
+    let seq = coordinator.request_hotplug(HotplugReason::Change);
+    let key = coordinator.take_request().unwrap();
+    coordinator.await_in_pass("a");
+    coordinator.finish_pass(key);
+
+    coordinator.settle("a", coordinator.start_reconcile(), Some(&FakeError::Failed));
+    assert!(harness.markers().is_empty(), "a failure settled the marker");
+    coordinator.settle("a", coordinator.start_reconcile(), Some(&FakeError::Gone));
+    assert_eq!(harness.markers(), [(seq, "change".to_owned())]);
+    assert_eq!(harness.settling(), 0);
+}
+
+/// Past the cap, the oldest waiting pass is dropped without a marker; the newest, once settled,
+/// logs one marker that covers every request.
+#[tokio::test(start_paused = true)]
+async fn settling_passes_are_capped() {
+    let harness = Harness::new(FakeDocker::default(), Arc::new(FakeReconciler::default()));
+    let coordinator = &harness.coordinator;
+    let mut last = 0;
+    for _ in 0..=HOTPLUG_SETTLING_CAP {
+        last = coordinator.request_hotplug(HotplugReason::Change);
+        let key = coordinator.take_request().unwrap();
+        coordinator.await_in_pass("a");
+        coordinator.finish_pass(key);
+    }
+    assert_eq!(harness.settling(), HOTPLUG_SETTLING_CAP);
+    assert!(harness.markers().is_empty());
+
+    coordinator.settle("a", coordinator.start_reconcile(), None);
+    assert_eq!(harness.markers(), [(last, "change".to_owned())]);
+    assert_eq!(harness.settling(), 0);
+}
+
+/// Work for a container outside the pass's list does not hold the marker back.
+#[tokio::test(start_paused = true)]
+async fn unrelated_activity_does_not_hold_the_marker() {
+    let harness = Harness::start(
+        FakeDocker::listing(&["a"]),
+        Arc::new(FakeReconciler::gated()),
+    );
+    let held = spawn_event(&harness.coordinator, start_event("b", harness.now()));
+    harness.reconciler.gate().entered.cancelled().await;
+
+    let seq = harness.coordinator.request_hotplug(HotplugReason::Change);
+    eventually("the marker", WITHIN, || !harness.markers().is_empty()).await;
+    assert_eq!(harness.markers(), [(seq, "change".to_owned())]);
+    assert!(!harness.idle(), "b is still reserved");
+
+    harness.reconciler.gate().open.cancel();
+    finish(held).await;
+}
+
+/// A failed apply holds the marker until the container's retry succeeds.
+#[tokio::test(start_paused = true)]
+async fn failed_apply_holds_the_marker() {
+    let harness = Harness::start(
+        FakeDocker::listing(&["a"]),
+        Arc::new(FakeReconciler::failing("a", 1)),
+    );
+    let seq = harness.coordinator.request_hotplug(HotplugReason::Change);
+    eventually("the pass to end", WITHIN, || harness.settling() == 1).await;
+    assert_eq!(harness.state().0, 1, "a is pending");
+    assert!(harness.markers().is_empty(), "marker with a pending");
+
+    eventually("the retry", WITHIN, || harness.state().0 == 0).await;
+    eventually("the marker", WITHIN, || !harness.markers().is_empty()).await;
+    tokio::time::sleep(Duration::from_mins(2)).await;
+    assert_eq!(harness.markers(), [(seq, "change".to_owned())]);
+    assert_eq!(harness.seen(), ["a", "a"]);
+}
+
+/// Markers keep advancing while every pass ends with a newer request queued: each pass is
+/// longer than the debounce ceiling, and a request arrives during every one of them.
+#[tokio::test(start_paused = true)]
+async fn markers_advance_under_continuous_hints() {
+    let delay = Duration::from_millis(5_500);
+    let harness = Harness::start(
+        FakeDocker {
+            clock: Some(Arc::new(TokioClock::new(base()))),
+            ..FakeDocker::listing(&["a"])
+        },
+        Arc::new(FakeReconciler {
+            delay,
+            ..FakeReconciler::default()
+        }),
+    );
+    let requester = Arc::clone(&harness.coordinator);
+    let requests = tokio::spawn(async move {
+        loop {
+            requester.request_hotplug(HotplugReason::Change);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+
+    eventually("three markers", WITHIN, || harness.markers().len() >= 3).await;
+    let seqs: Vec<u64> = harness.markers().iter().map(|(seq, _)| *seq).collect();
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+    // Every pass started the moment the previous one ended: a request was always queued, so
+    // the coordinator never waited for one (it would have waited until the next whole second).
+    let times = harness.docker.list_times();
+    let gaps: Vec<_> = times
+        .windows(2)
+        .map(|pair| pair[1].duration_since(pair[0]))
+        .collect();
+    assert!(gaps.len() >= 2, "{gaps:?}");
+    assert!(
+        gaps.iter()
+            .all(|gap| *gap == SignedDuration::try_from(delay).unwrap()),
+        "a pass waited for a request: {gaps:?}"
+    );
+    requests.abort();
+}
+
+/// A hot-plug pass that visits every container completes a reload left unannounced by a failed
+/// list, which is then logged exactly once.
+#[tokio::test(start_paused = true)]
+async fn hotplug_pass_completes_an_unannounced_reload() {
+    let docker = FakeDocker {
+        list_failures: AtomicUsize::new(1),
+        ..FakeDocker::listing(&["a"])
+    };
+    let harness = Harness::start(docker, Arc::new(FakeReconciler::default()));
+    harness.coordinator.request(1);
+    eventually("the failed list", WITHIN, || {
+        harness.docker.list_calls() == 1
+    })
+    .await;
+
+    let seq = harness.coordinator.request_hotplug(HotplugReason::Change);
+    eventually("the marker", WITHIN, || !harness.markers().is_empty()).await;
+    tokio::time::sleep(Duration::from_mins(2)).await;
+    assert_eq!(harness.completions(), ["1"]);
+    assert_eq!(harness.markers(), [(seq, "change".to_owned())]);
+}
+
+/// The reasons print in declaration order, whatever order they were requested in.
+#[test]
+fn reasons_display_in_order() {
+    let reasons = Reasons::default()
+        .with(HotplugReason::Fallback)
+        .with(HotplugReason::Change);
+    assert_eq!(reasons.to_string(), "change,fallback");
+    assert_eq!(Reasons::default().to_string(), "");
 }
 
 /// Go: `TestPublishAndReconcile_VisitsRunningContainers`. A `SIGHUP` publication reaches every
@@ -318,12 +661,12 @@ async fn gone_container_leaves_pending() {
     let harness = Harness::new(FakeDocker::default(), Arc::new(FakeReconciler::default()));
     let coordinator = &harness.coordinator;
     coordinator.request(1);
-    let key = coordinator.current();
+    let started = coordinator.start_reconcile();
 
-    coordinator.settle("c1", key, Some(&FakeError::Failed));
-    coordinator.settle("c1", key, Some(&FakeError::Gone));
-    coordinator.settle("c2", key, Some(&FakeError::Gone));
-    coordinator.finish_pass(key);
+    coordinator.settle("c1", started, Some(&FakeError::Failed));
+    coordinator.settle("c1", started, Some(&FakeError::Gone));
+    coordinator.settle("c2", started, Some(&FakeError::Gone));
+    coordinator.finish_pass(started.key);
 
     assert!(
         harness.settled(),
@@ -414,7 +757,11 @@ async fn reserved_pending_does_not_spin() {
         coordinator.reserve("c1", None, false),
         "could not reserve c1"
     );
-    coordinator.settle("c1", coordinator.current(), Some(&FakeError::Failed));
+    coordinator.settle(
+        "c1",
+        coordinator.start_reconcile(),
+        Some(&FakeError::Failed),
+    );
     coordinator.wake.notify_one();
 
     // Negative assertion: a window well past the entry's backoff.
@@ -573,7 +920,11 @@ async fn wall_clock_steps_move_neither_retries_nor_expiry() {
     );
     let coordinator = &harness.coordinator;
 
-    coordinator.settle("c1", coordinator.current(), Some(&FakeError::Failed));
+    coordinator.settle(
+        "c1",
+        coordinator.start_reconcile(),
+        Some(&FakeError::Failed),
+    );
     let due = coordinator.next_due();
     clock.set(base().checked_sub(SignedDuration::from_hours(1)).unwrap());
     assert_eq!(coordinator.next_due(), due);

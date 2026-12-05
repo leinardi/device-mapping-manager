@@ -22,6 +22,13 @@
 //! a pass runs coalesce: the pass finishes its current container, then starts again under the
 //! newest request, so no result is reported on behalf of an older one.
 //!
+//! The device hot-plug watcher requests passes too ([`Coordinator::request_hotplug`]), without a
+//! new epoch: such a pass runs under the latest request and announces no reload. Each hot-plug
+//! request has a sequence; a pass that takes requests waits, per pass, for the containers it
+//! listed to settle successfully (reconciled after the list, or gone), and then logs "device
+//! hot-plug pass complete" with the highest sequence it covers. A failing container holds back
+//! only the passes that listed it.
+//!
 //! It also adjudicates and applies container events: the event consumer only submits them
 //! ([`Coordinator::handle_event`]). Every reconcile or cleanup of a container first reserves it,
 //! so work requested for a container that is already being handled coalesces into one follow-up
@@ -36,7 +43,7 @@
 //! cannot be dropped mid-call, so this is how the same guarantee is kept.
 //! [`Coordinator::close_and_wait`] waits for every hold and transaction at shutdown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -65,6 +72,10 @@ const PROCESSED_TTL: Duration = Duration::from_mins(1);
 
 /// How often the lifecycle history is re-checked for runs whose cgroup is gone.
 const SWEEP_INTERVAL: Duration = Duration::from_mins(1);
+
+/// How many settled hot-plug passes wait for their containers at once. A newer one covers the
+/// requests of every older one, so the oldest is dropped, unannounced, to make room.
+const HOTPLUG_SETTLING_CAP: usize = 8;
 
 /// The event actions that end a run; every other action of the filtered stream (`start`,
 /// `unpause`) reconciles the container.
@@ -175,6 +186,110 @@ struct PassKey {
     epoch: u64,
 }
 
+/// Why a device hot-plug pass was requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotplugReason {
+    /// Device nodes changed under `/dev`.
+    Change,
+    /// The watch was (re)established, so changes made before it may have been missed.
+    Catchup,
+    /// The watch does not cover `/dev` completely, and the fallback interval passed.
+    Fallback,
+}
+
+impl HotplugReason {
+    const ALL: [Self; 3] = [Self::Change, Self::Catchup, Self::Fallback];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Change => "change",
+            Self::Catchup => "catchup",
+            Self::Fallback => "fallback",
+        }
+    }
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Change => 1,
+            Self::Catchup => 2,
+            Self::Fallback => 4,
+        }
+    }
+}
+
+impl fmt::Display for HotplugReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A set of [`HotplugReason`]s, shown comma-separated in declaration order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Reasons(u8);
+
+impl Reasons {
+    const fn with(self, reason: HotplugReason) -> Self {
+        Self(self.0 | reason.bit())
+    }
+
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl fmt::Display for Reasons {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for reason in HotplugReason::ALL {
+            if self.0 & reason.bit() != 0 {
+                if !first {
+                    formatter.write_str(",")?;
+                }
+                formatter.write_str(reason.as_str())?;
+                first = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The hot-plug requests not yet taken by a pass: the highest sequence and every reason.
+#[derive(Debug, Clone, Copy)]
+struct Wanted {
+    seq: u64,
+    reasons: Reasons,
+}
+
+impl Wanted {
+    const fn merge(self, other: Self) -> Self {
+        Self {
+            seq: if self.seq > other.seq {
+                self.seq
+            } else {
+                other.seq
+            },
+            reasons: self.reasons.union(other.reasons),
+        }
+    }
+}
+
+/// A pass that covers hot-plug requests, and the listed containers whose work has not yet
+/// settled successfully since the pass listed them: each mapped to the reconcile ticket current
+/// when it was recorded, so only a reconcile that started later settles it.
+#[derive(Debug)]
+struct Settling {
+    wanted: Wanted,
+    awaiting: BTreeMap<String, u64>,
+}
+
+/// When a reconcile started: the request it runs for and its ticket, which orders it against
+/// the hot-plug passes that wait for the container.
+#[derive(Debug, Clone, Copy)]
+struct Started {
+    key: PassKey,
+    ticket: u64,
+}
+
 /// A container whose last reconcile failed.
 #[derive(Debug)]
 struct PendingEntry {
@@ -233,6 +348,16 @@ struct State {
     processed: BTreeMap<String, Inspected>,
     /// A reservation for every container being handled.
     in_flight: BTreeMap<String, Reservation>,
+    /// The sequence of the last hot-plug request.
+    hotplug_seq: u64,
+    /// The hot-plug requests no pass has taken yet.
+    hotplug_wanted: Option<Wanted>,
+    /// The hot-plug requests the running pass covers, and its containers not yet settled.
+    hotplug_pass: Option<Settling>,
+    /// The passes that ended and whose containers have not all settled yet, oldest first.
+    hotplug_settling: VecDeque<Settling>,
+    /// Incremented when a reconcile starts.
+    reconcile_ticket: u64,
 }
 
 /// The single owner of reconciliation passes, retries and container events (see the module
@@ -287,6 +412,31 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
             self.metrics.set_reload_incomplete(true);
         }
         self.wake.notify_one();
+    }
+
+    /// Asks for a pass because device nodes under `/dev` may have changed, and returns the
+    /// request's sequence. It neither bumps the epoch nor marks a reload incomplete: the pass runs
+    /// under the latest request, and "device hot-plug pass complete" with a `seq` at least this
+    /// one is logged once every container listed after this request has been reconciled
+    /// successfully (or is gone). It never blocks.
+    pub fn request_hotplug(&self, reason: HotplugReason) -> u64 {
+        let seq = {
+            let mut state = self.lock();
+            state.hotplug_seq = state.hotplug_seq.wrapping_add(1);
+            let wanted = Wanted {
+                seq: state.hotplug_seq,
+                reasons: Reasons::default().with(reason),
+            };
+            state.hotplug_wanted = Some(match state.hotplug_wanted {
+                Some(queued) => queued.merge(wanted),
+                None => wanted,
+            });
+            state.dirty = true;
+            wanted.seq
+        };
+        debug!(seq, reason = %reason, "device hot-plug pass requested");
+        self.wake.notify_one();
+        seq
     }
 
     /// Asks for a pass under the newest generation already requested; the event loop calls it
@@ -451,7 +601,38 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
             return None;
         }
         state.dirty = false;
+        if let Some(wanted) = state.hotplug_wanted.take() {
+            let wanted = match state.hotplug_pass.take() {
+                Some(earlier) => earlier.wanted.merge(wanted),
+                None => wanted,
+            };
+            state.hotplug_pass = Some(Settling {
+                wanted,
+                awaiting: BTreeMap::new(),
+            });
+        }
         Some(state.latest)
+    }
+
+    /// Returns the hot-plug requests of a pass that did not visit every container to the
+    /// requests the next pass takes.
+    fn requeue_hotplug(&self) {
+        let mut state = self.lock();
+        if let Some(pass) = state.hotplug_pass.take() {
+            state.hotplug_wanted = Some(match state.hotplug_wanted {
+                Some(queued) => queued.merge(pass.wanted),
+                None => pass.wanted,
+            });
+        }
+    }
+
+    /// Records that the running pass waits for the container, if it covers hot-plug requests.
+    fn await_in_pass(&self, container_id: &str) {
+        let mut state = self.lock();
+        let ticket = state.reconcile_ticket;
+        if let Some(pass) = state.hotplug_pass.as_mut() {
+            pass.awaiting.insert(container_id.to_owned(), ticket);
+        }
     }
 
     /// Marks the latest request as needing a pass again (its list failed).
@@ -462,6 +643,9 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
     /// Lists the running containers and reconciles each under `key`.
     async fn pass(self: &Arc<Self>, context: &CallContext, key: PassKey) -> PassOutcome {
         let outcome = self.list_and_reconcile(context, key).await;
+        if outcome != PassOutcome::Done {
+            self.requeue_hotplug();
+        }
         self.mark_first_pass_ended();
         outcome
     }
@@ -496,6 +680,7 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
             if context.err().is_some() || self.superseded(key) {
                 return PassOutcome::Superseded;
             }
+            self.await_in_pass(&container.id);
             let _ = self
                 .reconcile_container(context, &container.id, None, MSG_RUNNING_FAILED)
                 .await;
@@ -602,13 +787,13 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
             }
 
             if reconcile {
-                let key = self.current();
+                let begun = self.start_reconcile();
                 let started = Inspected {
                     at: self.clock.now(),
                     monotonic: Instant::now(),
                 };
                 last_error = self.process_one(context, container_id, message).await.err();
-                self.settle(container_id, key, last_error.as_ref());
+                self.settle(container_id, begun, last_error.as_ref());
                 if last_error.is_none() && enumerated {
                     self.mark_processed(container_id, started);
                 }
@@ -724,14 +909,44 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
         }
     }
 
-    /// Records one reconcile that started under `key`. Success clears the container's pending
-    /// entry only if no newer request re-tagged it since; a container Docker no longer knows is
-    /// dropped; any other failure is (re)scheduled with backoff.
-    fn settle(&self, container_id: &str, key: PassKey, error: Option<&R::Error>) {
+    /// The latest request and a new ticket, taken as a reconcile starts.
+    fn start_reconcile(&self) -> Started {
+        let mut state = self.lock();
+        state.reconcile_ticket = state.reconcile_ticket.wrapping_add(1);
+        Started {
+            key: state.latest,
+            ticket: state.reconcile_ticket,
+        }
+    }
+
+    /// Records one reconcile that started as `started` says. Success clears the container's
+    /// pending entry only if no newer request re-tagged it since; a container Docker no longer
+    /// knows is dropped; any other failure is (re)scheduled with backoff. Success or a gone
+    /// container also settles the container for every hot-plug pass that recorded it before the
+    /// reconcile started.
+    fn settle(&self, container_id: &str, started: Started, error: Option<&R::Error>) {
+        let Started { key, ticket } = started;
         let now = Instant::now();
         let mut state = self.lock();
         let latest = state.latest;
         let settled = error.is_none_or(R::is_container_gone);
+
+        if settled {
+            let state = &mut *state;
+            for pass in state
+                .hotplug_pass
+                .iter_mut()
+                .chain(state.hotplug_settling.iter_mut())
+            {
+                if pass
+                    .awaiting
+                    .get(container_id)
+                    .is_some_and(|recorded| *recorded < ticket)
+                {
+                    pass.awaiting.remove(container_id);
+                }
+            }
+        }
 
         match state.pending.get_mut(container_id) {
             Some(entry) if settled && entry.key == key => {
@@ -756,6 +971,7 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
         }
 
         self.metrics.set_pending_containers(state.pending.len());
+        Self::announce_hotplug_locked(&mut state);
     }
 
     /// Records that a pass for `key` visited every listed container.
@@ -765,7 +981,34 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
             state.incomplete = false;
             self.metrics.set_reload_incomplete(false);
         }
+        if let Some(pass) = state.hotplug_pass.take() {
+            if state.hotplug_settling.len() >= HOTPLUG_SETTLING_CAP {
+                state.hotplug_settling.pop_front();
+            }
+            state.hotplug_settling.push_back(pass);
+        }
         Self::report_locked(&mut state);
+        Self::announce_hotplug_locked(&mut state);
+    }
+
+    /// Logs the completion of the newest ended hot-plug pass whose containers have all settled,
+    /// and forgets it with every older one, whose requests it covers. It waits for nothing else:
+    /// neither a newer request nor work for containers the pass did not wait for.
+    fn announce_hotplug_locked(state: &mut State) {
+        let Some(newest) = state
+            .hotplug_settling
+            .iter()
+            .rposition(|pass| pass.awaiting.is_empty())
+        else {
+            return;
+        };
+        let wanted = state.hotplug_settling[newest].wanted;
+        state.hotplug_settling.drain(..=newest);
+        info!(
+            seq = wanted.seq,
+            reasons = %wanted.reasons,
+            "device hot-plug pass complete"
+        );
     }
 
     /// Logs completion once per request when nothing is left for the latest request, and warns
@@ -812,6 +1055,7 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
         self.lock().latest != key
     }
 
+    #[cfg(test)]
     fn current(&self) -> PassKey {
         self.lock().latest
     }
