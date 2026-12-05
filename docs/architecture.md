@@ -236,7 +236,8 @@ the record of the exceptions the daemon added to `devices.allow` lives in its me
 `devices.list` cannot tell them from the runtime's baseline, so a restarted daemon cannot revoke an
 exception an earlier one added: a grant for a node removed while no daemon ran (or before a restart
 with the watch off revoked it) stays until the container is recreated. When such access has to be
-gone, recreate the container: neither the logs nor a denied open prove a revocation (a dry-run
+gone, recreate the container, with a policy and runtime settings that do not grant the device
+again: neither the logs nor a denied open prove a revocation (a dry-run
 daemon, or one started after the grant, logs a completion too, and an open can be denied by another
 control).
 
