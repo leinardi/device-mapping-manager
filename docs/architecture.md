@@ -220,7 +220,9 @@ flag does not leave it running.
 
 **Debounce.** Hints are collapsed into one request: 500 ms after the last one, at the latest 2 s
 after the first, so a steady stream of changes still requests a pass every 2 s. Each request
-counts in `sda_hotplug_passes_total`.
+counts in `sda_hotplug_passes_total`. Any change in a watched directory counts, not only a device
+node: a container that can write to a bind-mounted devtmpfs directory can keep the daemon running a
+pass over every container every 2 s, so treat such a writable mount as part of the daemon's load.
 
 **Rebuilds.** An event-queue overflow (events, removals of watches included, were lost) or `/dev`
 itself removed, moved or unmounted ends the watch; the supervisor builds a fresh one with the same
@@ -233,10 +235,12 @@ startup pass has ended.
 the record of the exceptions the daemon added to `devices.allow` lives in its memory, and
 `devices.list` cannot tell them from the runtime's baseline, so a restarted daemon cannot revoke an
 exception an earlier one added: a grant for a node removed while no daemon ran (or before a restart
-with the watch off revoked it) stays until the container is recreated. To take such access away,
-let the running daemon revoke it first (remove the node, wait for `device hot-plug pass complete`)
-and restart afterwards, or recreate the container. cgroup v2 has no such gap: the daemon recognises
-its own BPF wrapper by its encoding.
+with the watch off revoked it) stays until the container is recreated. To take such access away
+before a restart, let the running daemon revoke it and check that it did: opening the node in the
+container fails with `EPERM` (or `device hot-plug pass complete` is logged with a `seq` at least
+that of the `device hot-plug pass requested` line, at debug level, that followed the removal; an
+earlier completion line proves nothing about the removal). When that cannot be checked, recreate
+the container. cgroup v2 has no such gap: the daemon recognises its own BPF wrapper by its encoding.
 
 ## Launcher
 
