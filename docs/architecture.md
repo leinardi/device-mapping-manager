@@ -94,7 +94,9 @@ request: such a pass runs under the latest one, and announces no reload. Each ho
 a sequence (`seq`); a pass that takes requests records the containers it lists, and once every one
 of them has been reconciled successfully after the list, or is gone, the coordinator logs
 `device hot-plug pass complete` with the highest `seq` it covers and the reasons (`change`,
-`catchup`, `fallback`). A container whose apply keeps failing holds back only the passes that
+`catchup`, `fallback`). That line covers every earlier request too, and an earlier request gets no
+line of its own: a container an earlier pass listed and a later one did not was no longer running
+when the later list was taken. A container whose apply keeps failing holds back only the passes that
 listed it. Requests made while a pass runs coalesce into one trailing pass.
 
 Events go through the coordinator too (`Coordinator::handle_event`). Every reconcile or cleanup of a
@@ -195,8 +197,10 @@ reconciled on start, reload and `SIGHUP` as before. The watch is:
 - _full_ only after a walk that left nothing in scope unwatched.
 
 While the watch is not full, a fallback timer requests a pass every 60 s, and while it is degraded
-also asks the watcher to walk everything again, which retries the missing watches. 60 s is the
-interval of the request: when the pass completes still depends on Docker and the coordinator.
+also asks the watcher to walk everything again, which retries the missing watches. A walk that
+makes the watch full again requests one more pass, since a node made in a directory before its new
+watch existed is seen by no event. 60 s is the interval of the request: when the pass completes
+still depends on Docker and the coordinator.
 
 **Traversal.** Every directory is opened by its path relative to `/dev` from one pinned `/dev`
 descriptor, with `openat2` under `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`,
