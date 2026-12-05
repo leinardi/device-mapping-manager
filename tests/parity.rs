@@ -628,7 +628,7 @@ fn run_daemon(binary: &str, go: bool) -> Run {
             |error| panic!("free port: {error}"),
             |address| address.port(),
         );
-    let args = spelled(
+    let mut args = spelled(
         &[
             "--dry-run",
             "--log-level=debug",
@@ -638,6 +638,11 @@ fn run_daemon(binary: &str, go: bool) -> Run {
         ],
         go,
     );
+    // The /dev watch has no 1.x counterpart (docs/migration.md): its passes would add to the
+    // Engine reads, so the Rust run is compared with it off.
+    if !go {
+        args.push("--watch-devices=false".to_owned());
+    }
     let mut child = Command::new(binary)
         .args(&args)
         .env_clear()

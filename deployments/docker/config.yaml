@@ -13,6 +13,8 @@
 
 # dry-run: false         # log rules without writing to cgroup; a reload can turn it off, not on
 
+# watch-devices: true    # reconcile when device nodes appear or vanish under /dev [restart required]
+
 # Policy mode: opt-in (default) or all.
 # opt-in: process only containers with label swarm-device-access.enable=true
 # all:    process all containers unless swarm-device-access.enable=false

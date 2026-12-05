@@ -48,6 +48,8 @@ pub struct Settings {
     pub log_format: String,
     pub log_level: String,
     pub log_time: bool,
+    /// Watch `/dev` for device hot-plug; fixed at startup.
+    pub watch_devices: bool,
     pub docker_socket: String,
     pub metrics_addr: String,
     pub debug_addr: String,
@@ -82,6 +84,7 @@ impl Settings {
             log_format: args.log_format.clone(),
             log_level: args.log_level.clone(),
             log_time: args.log_time,
+            watch_devices: args.watch_devices,
             docker_socket: args.docker_socket.clone(),
             metrics_addr: args.metrics_addr.clone(),
             debug_addr: args.debug_addr.clone(),
@@ -120,6 +123,9 @@ impl Settings {
         }
         if let Some(value) = file.dry_run.filter(|_| from_file("dry-run")) {
             merged.dry_run = value;
+        }
+        if let Some(value) = file.watch_devices.filter(|_| from_file("watch-devices")) {
+            merged.watch_devices = value;
         }
         if let Some(value) = file
             .device_allow
@@ -178,7 +184,8 @@ impl Settings {
     }
 
     /// Go's `coldChanges`: the restart-only settings that differ between `self` and `next` (the
-    /// timestamp joins them: the subscriber fixes it at startup).
+    /// timestamp joins them: the subscriber fixes it at startup; so does the `/dev` watch, which
+    /// starts with the daemon).
     #[must_use]
     pub fn cold_changes(&self, next: &Self) -> Vec<&'static str> {
         [
@@ -190,6 +197,7 @@ impl Settings {
         .filter(|(_, current, next)| current != next)
         .map(|(key, _, _)| key)
         .chain((self.log_time != next.log_time).then_some("log-time"))
+        .chain((self.watch_devices != next.watch_devices).then_some("watch-devices"))
         .collect()
     }
 }
@@ -291,6 +299,7 @@ impl Reloader {
         next.metrics_addr.clone_from(&self.current.metrics_addr);
         next.debug_addr.clone_from(&self.current.debug_addr);
         next.log_time = self.current.log_time;
+        next.watch_devices = self.current.watch_devices;
 
         (self.configure_logger)(&next.log_format, &next.log_level);
         let generation = (self.publish_and_reconcile)(runtime).await;

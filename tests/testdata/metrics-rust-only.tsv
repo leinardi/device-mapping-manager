@@ -1,0 +1,4 @@
+# The sda_ families only the Rust daemon has, in the format of metrics-inventory.tsv (which stays
+# the 1.x baseline): what `src/metrics/recorder/tests.rs` expects the exposition to carry beside
+# the 1.x families. Each is a numbered difference in docs/migration.md.
+sda_hotplug_passes_total	counter		Reconciliation passes requested after device nodes changed under /dev.

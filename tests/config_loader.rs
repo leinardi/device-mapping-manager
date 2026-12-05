@@ -78,6 +78,8 @@ fn schema(json: &Json) -> Option<FileSchema> {
         device_deny: list(&json["deviceDeny"]),
         metrics_addr: text(&json["metricsAddr"]).to_owned(),
         debug_addr: text(&json["debugAddr"]).to_owned(),
+        // Not a 1.x key: the corpus never sets it.
+        watch_devices: None,
     })
 }
 

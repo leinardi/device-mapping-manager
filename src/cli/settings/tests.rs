@@ -32,6 +32,7 @@ fn default_settings() -> Settings {
         log_level: "info".to_owned(),
         docker_socket: "/var/run/docker.sock".to_owned(),
         policy_mode: "opt-in".to_owned(),
+        watch_devices: true,
         ..Settings::default()
     }
 }
@@ -61,6 +62,21 @@ fn merge_settings_precedence() {
     assert_eq!(merged.device_deny, Some(strings(&["/dev/sda"])));
     assert_eq!(merged.log_format, "text");
     assert_eq!(merged.docker_socket, "/var/run/docker.sock");
+}
+
+/// `watch-devices` from the file applies unless the command line set it.
+#[test]
+fn merge_settings_watch_devices() {
+    let file = FileSchema {
+        watch_devices: Some(false),
+        ..FileSchema::default()
+    };
+    let merged = Settings::merge(&default_settings(), &set(&[]), &file);
+    assert!(!merged.watch_devices, "the file's");
+    let merged = Settings::merge(&default_settings(), &set(&["watch-devices"]), &file);
+    assert!(merged.watch_devices, "the command line's");
+    let merged = Settings::merge(&default_settings(), &set(&[]), &FileSchema::default());
+    assert!(merged.watch_devices, "the default");
 }
 
 /// Go: `TestMergeSettings_DoesNotAlias`. Rust's ownership makes the aliasing impossible; what is
@@ -357,6 +373,25 @@ async fn reload_cold_field_change_ignored() {
          policy_mode=all\n"
     );
     assert_eq!(env.logger_config(), ["text/info"]);
+}
+
+/// `watch-devices` is fixed at startup: a reload that changes it is logged and ignored, and the
+/// rest of the file is applied.
+#[tokio::test]
+async fn reload_watch_devices_change_ignored() {
+    let mut env = ReloadEnv::new(&default_settings(), &[], "log-level: info\n");
+    env.reload("watch-devices: false\npolicy-mode: all\n")
+        .await
+        .unwrap();
+    assert!(env.reloader.current.watch_devices);
+    assert_eq!(env.store.load().policy.mode(), Mode::All);
+    assert!(
+        env.logs.contents().contains(
+            "level=INFO config reload: setting requires a restart; ignored key=watch-devices\n"
+        ),
+        "{}",
+        env.logs.contents()
+    );
 }
 
 /// Go: `TestReload_DryRunTransitions`, true to false is applied.

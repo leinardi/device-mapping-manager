@@ -83,8 +83,38 @@ debug-addr: "127.0.0.1:6060"
         device_deny: Some(Vec::new()),
         metrics_addr: String::new(),
         debug_addr: "127.0.0.1:6060".to_owned(),
+        watch_devices: None,
     };
     assert_eq!(load_file(&path).unwrap(), want);
+}
+
+/// `watch-devices` takes a bool; absent leaves the flag in force; `null` and any other shape
+/// are refused, as for every bool key.
+#[test]
+fn load_file_watch_devices() {
+    let directory = TempDir::new();
+    for (content, want) in [
+        ("watch-devices: false\n", Some(false)),
+        ("watch-devices: true\n", Some(true)),
+        ("log-level: info\n", None),
+    ] {
+        let got = load_file(&directory.write_config(content)).unwrap();
+        assert_eq!(got.watch_devices, want, "{content}");
+    }
+    for content in [
+        "watch-devices: null\n",
+        "watch-devices: \"no\"\n",
+        "watch-devices: [true]\n",
+        "watch-devices: 1\n",
+    ] {
+        let error = load_file(&directory.write_config(content)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(r#"key "watch-devices" must be a boolean"#),
+            "{content}: {error}"
+        );
+    }
 }
 
 /// Go: `TestLoadFile_EmptyInputs`

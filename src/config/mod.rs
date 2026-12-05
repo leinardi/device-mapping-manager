@@ -73,6 +73,8 @@ pub struct FileSchema {
     pub metrics_addr: String,
     /// `debug-addr`.
     pub debug_addr: String,
+    /// `watch-devices`.
+    pub watch_devices: Option<bool>,
 }
 
 /// Why the config file could not be loaded, with Go's text.

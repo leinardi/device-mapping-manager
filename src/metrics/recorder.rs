@@ -15,7 +15,8 @@
  */
 
 //! The daemon's metrics: every `sda_` family of the 1.x daemon with its name, type, labels and
-//! help text, and the methods the daemon records through, on prometheus-client.
+//! help text, the families only this daemon has (`sda_hotplug_passes`), and the methods the
+//! daemon records through, on prometheus-client.
 //!
 //! The recorder owns its [`Registry`], so the metrics server exposes exactly what it was given:
 //! the `sda_*` families and service-kit's `process_*` collector. Counters are registered without
@@ -105,6 +106,7 @@ struct Families {
     last_event_timestamp: Gauge,
     pending_containers: Gauge,
     reload_incomplete: Gauge,
+    hotplug_passes: Counter,
 }
 
 impl Default for Recorder {
@@ -200,6 +202,11 @@ impl Recorder {
                 "1 until a reconciliation pass for the latest config and trigger has visited \
                  every running container, else 0.",
             ),
+            hotplug_passes: register(
+                &mut registry,
+                "sda_hotplug_passes",
+                "Reconciliation passes requested after device nodes changed under /dev.",
+            ),
             registry,
         };
         Self {
@@ -261,6 +268,14 @@ impl Recorder {
     pub fn inc_reload_reapply(&self) {
         if let Some(families) = &self.families {
             families.reload_reapplies.inc();
+        }
+    }
+
+    /// Counts a reconciliation pass requested after device nodes changed under `/dev` (no 1.x
+    /// counterpart).
+    pub fn inc_hotplug_pass(&self) {
+        if let Some(families) = &self.families {
+            families.hotplug_passes.inc();
         }
     }
 

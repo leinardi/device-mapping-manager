@@ -42,12 +42,35 @@ fn defaults_are_go_defaults() {
     assert!(!args.log_time);
     assert_eq!(args.docker_socket, "/var/run/docker.sock");
     assert!(!args.dry_run);
+    assert!(args.watch_devices, "no 1.x counterpart: on by default");
     assert_eq!(args.policy_mode, "opt-in");
     assert!(args.device_allow.is_empty() && args.device_deny.is_empty());
     assert_eq!(args.metrics_addr, "");
     assert_eq!(args.debug_addr, "");
     assert_eq!(args.config, "");
     assert!(parsed.set.is_empty());
+}
+
+/// `--watch-devices` is a bool flag: `=false` turns it off, the bare flag on; a separate value
+/// is a positional argument, refused; the single-dash spelling is refused (Q1).
+#[test]
+fn watch_devices_flag() {
+    let parsed = parse_args(&["--watch-devices=false"]).unwrap();
+    assert!(!parsed.args.watch_devices);
+    assert!(parsed.set.contains("watch-devices"));
+    let parsed = parse_args(&["--watch-devices"]).unwrap();
+    assert!(parsed.args.watch_devices);
+    assert_eq!(parse_args(&["--watch-devices=maybe"]).unwrap_err().code, 2);
+    assert_eq!(
+        parse_args(&["--watch-devices", "false"]).unwrap_err().code,
+        2
+    );
+    let exit = parse_args(&["-watch-devices=false"]).unwrap_err();
+    assert_eq!(exit.code, 2);
+    assert_eq!(
+        first_line(&exit),
+        "error: single-dash long flags are not supported: '-watch-devices'; use '--watch-devices'"
+    );
 }
 
 /// Q1: a single-dash flag is refused with exit 2, naming its double-dash spelling when it is a

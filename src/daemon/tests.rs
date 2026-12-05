@@ -32,6 +32,7 @@ use super::{DOCKER_CALL_TIMEOUT, OnSubscribed, Options, Readiness, run_with};
 use crate::config::{Runtime, new_store};
 use crate::docker::CallContext;
 use crate::docker::types::{Actor, Event};
+use crate::hotplug::{OnFallback, OnHotplug, OnWatching};
 use crate::metrics::Recorder;
 use crate::metrics::testing::Scrape;
 use crate::policy::Global;
@@ -53,11 +54,28 @@ struct Daemon {
 }
 
 impl Daemon {
-    /// Go's `run` with `start_watcher` as the reload watcher.
+    /// Go's `run` with `start_watcher` as the reload watcher and no `/dev` watcher.
     fn start<W, F>(docker: FakeDocker, start_watcher: W) -> Self
     where
         W: FnOnce(CancellationToken, OnReload, OnSubscribed) -> F + Send + 'static,
         F: Future<Output = ()> + Send + 'static,
+    {
+        Self::start_with(docker, start_watcher, true, noop_dev_watcher)
+    }
+
+    /// [`Daemon::start`] with `--watch-devices` set to `watch_devices` and
+    /// `start_dev_watcher` as the `/dev` watcher.
+    fn start_with<W, F, H, G>(
+        docker: FakeDocker,
+        start_watcher: W,
+        watch_devices: bool,
+        start_dev_watcher: H,
+    ) -> Self
+    where
+        W: FnOnce(CancellationToken, OnReload, OnSubscribed) -> F + Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
+        H: FnOnce(CancellationToken, OnHotplug, OnWatching, OnFallback) -> G + Send + 'static,
+        G: Future<Output = ()> + Send + 'static,
     {
         let clock: Arc<dyn Clock> = Arc::new(TokioClock::new(base()));
         let docker = Arc::new(FakeDocker {
@@ -88,10 +106,13 @@ impl Daemon {
             readiness: readiness.clone(),
             call_timeout: DOCKER_CALL_TIMEOUT,
             clock,
+            watch_devices,
         };
         let context = CallContext::new();
         let running = context.clone();
-        let task = tokio::spawn(async move { run_with(&running, options, start_watcher).await });
+        let task = tokio::spawn(async move {
+            run_with(&running, options, start_watcher, start_dev_watcher).await;
+        });
         Self {
             docker,
             metrics,
@@ -116,6 +137,50 @@ async fn noop_watcher(
     _on_reload: OnReload,
     _on_subscribed: OnSubscribed,
 ) {
+}
+
+/// A `/dev` watcher that does nothing.
+async fn noop_dev_watcher(
+    _cancel: CancellationToken,
+    _on_hotplug: OnHotplug,
+    _on_watching: OnWatching,
+    _on_fallback: OnFallback,
+) {
+}
+
+/// The `/dev` watcher's callbacks, handed to the test once the daemon starts the watcher.
+struct DevCallbacks {
+    hotplug: OnHotplug,
+    watching: OnWatching,
+    fallback: OnFallback,
+}
+
+/// A `/dev` watcher that hands its callbacks to the test (calling `on_watching` at once when
+/// `immediately` is set) and then waits for cancellation.
+fn handing_dev_watcher(
+    sender: oneshot::Sender<DevCallbacks>,
+    immediately: bool,
+) -> impl FnOnce(
+    CancellationToken,
+    OnHotplug,
+    OnWatching,
+    OnFallback,
+) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
++ Send
++ 'static {
+    move |cancel, on_hotplug, mut on_watching, on_fallback| {
+        Box::pin(async move {
+            if immediately {
+                on_watching(5);
+            }
+            let _ = sender.send(DevCallbacks {
+                hotplug: on_hotplug,
+                watching: on_watching,
+                fallback: on_fallback,
+            });
+            cancel.cancelled().await;
+        })
+    }
 }
 
 /// An event with only an actor and a time, as the Go tests send them.
@@ -267,4 +332,146 @@ async fn run_waits_for_its_background_tasks() {
         *ended.lock().unwrap(),
         "run returned before the watcher ended"
     );
+}
+/// A debounced change counts a hot-plug pass and lists every container; an establish requests a
+/// catch-up pass without counting one, and logs its sequence; a fallback requests a pass too.
+#[tokio::test(start_paused = true)]
+async fn run_reconciles_on_device_hotplug() {
+    let (sender, handed) = oneshot::channel();
+    let daemon = Daemon::start_with(
+        FakeDocker::listing(&["listed"]),
+        noop_watcher,
+        true,
+        handing_dev_watcher(sender, false),
+    );
+    let docker = Arc::clone(&daemon.docker);
+    eventually("the startup pass", WITHIN, || docker.list_calls() == 1).await;
+    let DevCallbacks {
+        hotplug: on_hotplug,
+        watching: mut on_watching,
+        fallback: on_fallback,
+    } = handed.await.unwrap();
+
+    on_watching(7);
+    eventually("the catch-up pass", WITHIN, || docker.list_calls() == 2).await;
+    let hotplug_passes = || Scrape::of(&daemon.metrics).value("sda_hotplug_passes_total", &[]);
+    assert_eq!(hotplug_passes(), Some(0.0), "a catch-up is not counted");
+    eventually("the catch-up marker", WITHIN, || {
+        daemon
+            .logs
+            .contents()
+            .contains("device hot-plug pass complete reasons=catchup seq=1")
+    })
+    .await;
+    assert!(
+        daemon
+            .logs
+            .contents()
+            .contains("level=INFO watching /dev for device hot-plug seq=1 watches=7"),
+        "{}",
+        daemon.logs.contents()
+    );
+
+    on_hotplug();
+    eventually("the hot-plug pass", WITHIN, || docker.list_calls() == 3).await;
+    assert_eq!(hotplug_passes(), Some(1.0));
+
+    on_fallback();
+    eventually("the fallback pass", WITHIN, || docker.list_calls() == 4).await;
+    assert_eq!(hotplug_passes(), Some(1.0), "a fallback is not counted");
+    assert!(
+        !daemon
+            .logs
+            .contents()
+            .contains("config reload complete generation=1 epoch=2"),
+        "a hot-plug pass announced a reload"
+    );
+    daemon.stop().await;
+}
+
+/// The `/dev` watcher starts only once the startup pass has ended, so a watcher that establishes
+/// at once (calling `on_watching` before it returns its future) cannot run a pass that releases the
+/// event loop before the startup pass. The startup pass here takes the whole inspect timeout.
+#[tokio::test(start_paused = true)]
+async fn the_dev_watcher_starts_after_the_startup_pass() {
+    let docker = FakeDocker {
+        inspect_blocks: true,
+        ..FakeDocker::listing(&["listed"])
+    };
+    let seen = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&seen);
+    let daemon_docker: Arc<Mutex<Option<Arc<FakeDocker>>>> = Arc::new(Mutex::new(None));
+    let handle = Arc::clone(&daemon_docker);
+    let watcher = move |cancel: CancellationToken,
+                        _on_hotplug: OnHotplug,
+                        mut on_watching: OnWatching,
+                        _on_fallback: OnFallback| {
+        // Synchronously, as the seam is called: what the startup pass had done by then.
+        let docker = handle.lock().unwrap().clone().unwrap();
+        *record.lock().unwrap() = Some((docker.list_calls(), docker.inspects_ended().len()));
+        on_watching(1);
+        async move { cancel.cancelled().await }
+    };
+    let daemon = Daemon::start_with(docker, noop_watcher, true, watcher);
+    *daemon_docker.lock().unwrap() = Some(Arc::clone(&daemon.docker));
+    let docker = Arc::clone(&daemon.docker);
+    eventually("the watcher", WITHIN, || seen.lock().unwrap().is_some()).await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some((1, 1)),
+        "the watcher started before the startup pass ended"
+    );
+    eventually("the catch-up pass", WITHIN, || docker.list_calls() >= 2).await;
+    daemon.stop().await;
+}
+
+/// With `--watch-devices=false` the `/dev` watcher is never started.
+#[tokio::test(start_paused = true)]
+async fn run_without_watch_devices_starts_no_dev_watcher() {
+    let started = Arc::new(Mutex::new(false));
+    let flag = Arc::clone(&started);
+    let watcher = move |_cancel: CancellationToken,
+                        _on_hotplug: OnHotplug,
+                        _on_watching: OnWatching,
+                        _on_fallback: OnFallback| {
+        *flag.lock().unwrap() = true;
+        async {}
+    };
+    let daemon = Daemon::start_with(
+        FakeDocker::listing(&["listed"]),
+        noop_watcher,
+        false,
+        watcher,
+    );
+    let docker = Arc::clone(&daemon.docker);
+    eventually("the startup pass", WITHIN, || docker.list_calls() == 1).await;
+    daemon.stop().await;
+    assert!(!*started.lock().unwrap());
+}
+
+/// A `/dev` watcher that never ends on its own still ends with the daemon: run waits for it, and
+/// it ends on cancellation.
+#[tokio::test(start_paused = true)]
+async fn a_never_ending_dev_watcher_does_not_block_shutdown() {
+    let ended = Arc::new(Mutex::new(false));
+    let watcher_ended = Arc::clone(&ended);
+    let watcher = move |cancel: CancellationToken,
+                        _on_hotplug: OnHotplug,
+                        _on_watching: OnWatching,
+                        _on_fallback: OnFallback| async move {
+        cancel.cancelled().await;
+        *watcher_ended.lock().unwrap() = true;
+    };
+    let daemon = Daemon::start_with(
+        FakeDocker::listing(&["listed"]),
+        noop_watcher,
+        true,
+        watcher,
+    );
+    let docker = Arc::clone(&daemon.docker);
+    eventually("the startup pass", WITHIN, || docker.list_calls() == 1).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), daemon.stop())
+        .await
+        .expect("shutdown");
+    assert!(*ended.lock().unwrap());
 }

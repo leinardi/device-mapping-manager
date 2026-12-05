@@ -20,7 +20,7 @@
 mod coordinator;
 mod events;
 
-pub use coordinator::{ContainerLister, Coordinator, Reconciler, Settings};
+pub use coordinator::{ContainerLister, Coordinator, HotplugReason, Reconciler, Settings};
 
 use std::future::Future;
 use std::sync::Arc;
@@ -29,10 +29,11 @@ use std::time::Duration;
 
 use service_kit::tokio_util::sync::CancellationToken;
 use service_kit::tokio_util::task::TaskTracker;
-use tracing::warn;
+use tracing::{info, warn};
 
 use self::events::{Listener, subscribe};
 use crate::docker::{CallContext, DockerApi};
+use crate::hotplug::{self, OnFallback, OnHotplug, OnWatching};
 use crate::metrics::Recorder;
 use crate::processor::{Inspector, Processor};
 use crate::systemd::{self, OnReload};
@@ -78,6 +79,8 @@ pub struct Options<D, I> {
     /// tests).
     pub call_timeout: Duration,
     pub clock: Arc<dyn Clock>,
+    /// Watch `/dev` and reconcile after device nodes change (`--watch-devices`).
+    pub watch_devices: bool,
 }
 
 /// The systemd watcher's callback on each successful subscription.
@@ -95,16 +98,23 @@ where
     D: DockerApi + 'static,
     I: Inspector,
 {
-    run_with(context, options, systemd::supervise).await;
+    run_with(context, options, systemd::supervise, hotplug::supervise).await;
 }
 
-/// [`run`] with the systemd watcher a test replaces: Go's `startWatcher` seam.
-async fn run_with<D, I, W, F>(context: &CallContext, options: Options<D, I>, start_watcher: W)
-where
+/// [`run`] with the systemd watcher (Go's `startWatcher` seam) and the `/dev` watcher a test
+/// replaces.
+async fn run_with<D, I, W, F, H, G>(
+    context: &CallContext,
+    options: Options<D, I>,
+    start_watcher: W,
+    start_dev_watcher: H,
+) where
     D: DockerApi + 'static,
     I: Inspector,
     W: FnOnce(CancellationToken, OnReload, OnSubscribed) -> F,
     F: Future<Output = ()> + Send + 'static,
+    H: FnOnce(CancellationToken, OnHotplug, OnWatching, OnFallback) -> G + Send + 'static,
+    G: Future<Output = ()> + Send + 'static,
 {
     let Options {
         docker,
@@ -113,6 +123,7 @@ where
         readiness,
         call_timeout,
         clock,
+        watch_devices,
     } = options;
     let since = clock.now();
     let listener_clock = Arc::clone(&clock);
@@ -172,6 +183,45 @@ where
     // The startup pass reconciles every running container under the startup config. In live
     // mode that replaces or strips grants a previous instance left behind.
     coordinator.request(processor.generation());
+
+    // The /dev watcher starts once the first pass has ended, so none of its requests can run a
+    // pass that releases the event loop before the startup pass. Each establish asks for a
+    // catch-up pass (changes made while nothing watched, the startup pass included, were
+    // missed); each debounced change and each fallback tick asks for a pass too. A hot-plug pass
+    // is an ordinary pass over every container: the policy alone decides what it grants.
+    if watch_devices {
+        let changed = Arc::clone(&coordinator);
+        let hotplug_metrics = metrics.clone();
+        let on_hotplug: OnHotplug = Arc::new(move || {
+            hotplug_metrics.inc_hotplug_pass();
+            changed.request_hotplug(HotplugReason::Change);
+        });
+        let watching = Arc::clone(&coordinator);
+        let on_watching: OnWatching = Box::new(move |watches| {
+            let seq = watching.request_hotplug(HotplugReason::Catchup);
+            info!(seq, watches, "watching /dev for device hot-plug");
+        });
+        let fallback = Arc::clone(&coordinator);
+        let on_fallback: OnFallback = Arc::new(move || {
+            fallback.request_hotplug(HotplugReason::Fallback);
+        });
+        let first_pass = Arc::clone(&coordinator);
+        let watcher_context = context.clone();
+        background.spawn(async move {
+            first_pass.await_first_pass(&watcher_context).await;
+            if watcher_context.err().is_some() {
+                return;
+            }
+            start_dev_watcher(
+                watcher_context.cancellation(),
+                on_hotplug,
+                on_watching,
+                on_fallback,
+            )
+            .await;
+        });
+    }
+
     coordinator.await_first_pass(context).await;
 
     let listener = Listener {
