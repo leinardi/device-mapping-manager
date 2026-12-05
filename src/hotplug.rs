@@ -866,7 +866,9 @@ impl Tree {
     /// A watched inode under a new name (a renamed directory) keeps its watch at the cap: the
     /// kernel hands back the watch it has, so the count does not grow.
     fn install(&mut self, rel: &str, fd: &OwnedFd) -> Result<Option<i32>, Errno> {
-        let at_cap = !self.by_rel.contains_key(rel) && self.watches.len() >= self.seams.max_watches;
+        // Whatever the name: a new inode under a name a renamed directory left in `by_rel`
+        // would be a new watch all the same.
+        let at_cap = self.watches.len() >= self.seams.max_watches;
         // The magic link names the inode the descriptor holds, whatever the path names now.
         let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
         let wd = (self.seams.add_watch)(self.notify.as_fd(), &path, rel, MASK)?;

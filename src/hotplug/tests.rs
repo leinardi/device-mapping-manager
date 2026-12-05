@@ -633,6 +633,39 @@ fn a_rename_at_the_cap_keeps_the_watch() {
     assert!(tree.degraded());
 }
 
+/// A new directory under the old name of a renamed one is a new watch: refused at the cap. The
+/// hook makes the order certain: the walk opens the new `a` before the old one, moved to `a/b`.
+#[test]
+fn a_new_directory_under_a_renamed_name_respects_the_cap() {
+    let dir = TempDir::new("sda-hotplug");
+    mkdirs(dir.path(), &["a"]);
+    let root = dir.path().to_owned();
+    let armed = Arc::new(AtomicBool::new(false));
+    let fire = Arc::clone(&armed);
+    let seams = Seams {
+        max_watches: 2,
+        before_open: Some(Arc::new(move |rel| {
+            if rel == "a" && fire.swap(false, Ordering::SeqCst) {
+                fs::rename(root.join("a"), root.join("old")).unwrap();
+                fs::create_dir(root.join("a")).unwrap();
+                fs::rename(root.join("old"), root.join("a/b")).unwrap();
+            }
+        })),
+        ..Seams::default()
+    };
+    let mut tree = tree_at(dir.path(), seams);
+    tree.resync(&no_cancel()).unwrap();
+    assert_eq!(tree.watched_dirs(), ["", "a"]);
+    armed.store(true, Ordering::SeqCst);
+    tree.resync(&no_cancel()).unwrap();
+    assert!(
+        tree.watch_count() <= 2,
+        "past the cap: {:?}",
+        tree.watched_dirs()
+    );
+    assert!(tree.degraded());
+}
+
 /// The cancel flag stops a walk before it opens the next directory.
 #[test]
 fn cancellation_stops_a_walk_between_directories() {
