@@ -47,8 +47,9 @@ use tokio::time::Instant;
 
 use crate::daemon::{check_counts, require_processed, require_skipped};
 use crate::daemon_process::{
-    DaemonLog, MSG_PROCESSED, MSG_SKIPPED_POLICY, MSG_WATCHER_STARTED, follow_logs, for_container,
-    with_msg,
+    DETECT_TIMEOUT, DaemonLog, MSG_HOTPLUG_COMPLETE, MSG_HOTPLUG_REQUESTED, MSG_HOTPLUG_WATCHING,
+    MSG_PROCESSED, MSG_SKIPPED_POLICY, MSG_WATCHER_STARTED, Record, follow_logs, for_container,
+    message_of, number, text, with_msg,
 };
 use crate::docker::start_test_container;
 use crate::docker::{CLEANUP_TIMEOUT, TEST_IMAGE, ensure_test_image, short_id, start_container};
@@ -67,6 +68,14 @@ const MSG_EPERM: &str = "Operation not permitted";
 
 /// Bounds how long daemon-reload may take to remove the device program after systemctl returns.
 const WIPE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds how long a probe may take to follow a device node added or removed under `/dev`: the
+/// debounce (at most 2 s) and one pass.
+const HOTPLUG_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the negative control watches the probe stay denied.
+const HOTPLUG_QUIET: Duration = Duration::from_secs(5);
+/// The probe node inside the target container, outside the daemon's scanned bind source: it has
+/// the device's numbers and never disappears, so a denial is the cgroup's, never `ENOENT`.
+const HOTPLUG_PROBE: &str = "/tmp/sda-probe";
 /// Spaces the probes while waiting for the wipe, and the polls of a probe's exit code.
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Bounds one `systemctl daemon-reload`.
@@ -203,6 +212,269 @@ pub async fn restart_reconciles_leftover_grants(test: TestHandle) -> TestResult 
     .await
 }
 
+/// Device hot-plug (Q19): a device node created under a `/dev` directory an opted-in container
+/// binds is granted to it, and revoked once removed, with no container restart. The daemons run
+/// without the D-Bus socket, so the systemd watcher never requests a pass: only the startup pass
+/// and the `/dev` watch can. The probe is a node with the device's numbers made inside the
+/// container, outside the bind source; the host node is made and removed through a privileged
+/// helper. Each change must be followed, after a log snapshot, by a change-triggered request and
+/// its completion marker (matched by sequence, in either order), and by the access change. The
+/// watcher requests full passes, so this proves that a pass followed the change, not which node
+/// caused it. The subtest runs the same change with `--watch-devices=false`: the probe stays
+/// denied and no hot-plug pass completes.
+pub async fn hotplug_follows_device_nodes(test: TestHandle) -> TestResult {
+    if !enforce_requested() {
+        return Err(test.skip(format!(
+            "set {ENV_ENFORCE}=1 to run: it attaches BPF programs and creates device nodes under \
+             /dev on this host"
+        )));
+    }
+    ensure_test_image(&test).await?;
+    let image = suite().image.clone();
+    require_enforce_host(&test)?;
+
+    let device = pick_device(&test).await?;
+    let (kind, major, minor) = node_numbers(&test, &device)?;
+
+    let helper = start_dev_helper(&test).await?;
+    let dir = format!("/dev/sda-it-{}", std::process::id());
+    run_in(&test, &helper, &["mkdir", &dir], "create the bind source").await?;
+    let (cleanup_test, cleanup_helper, cleanup_dir) = (test.clone(), helper.clone(), dir.clone());
+    test.cleanup(move || async move {
+        let _ = exec_in(&cleanup_test, &cleanup_helper, &["rm", "-rf", &cleanup_dir]).await;
+    });
+    let node = format!("{dir}/hot");
+    let mknod = ["mknod", node.as_str(), kind, major.as_str(), minor.as_str()];
+
+    let target =
+        start_test_container(&test, &[(LABEL_ENABLE, "true")], &[&format!("{dir}:{dir}")]).await?;
+    let probe = ["mknod", HOTPLUG_PROBE, kind, major.as_str(), minor.as_str()];
+    run_in(&test, &target, &probe, "create the probe").await?;
+
+    let daemon =
+        start_daemon_container_with(&test, &image, Build::Rust, &["watch-devices=true"], false)
+            .await?;
+    let watching = daemon
+        .log
+        .wait(&test, "the /dev watch", &with_msg(MSG_HOTPLUG_WATCHING))
+        .await?;
+    let catchup = number(&watching, "seq")
+        .ok_or_else(|| test.fatal(format!("{MSG_HOTPLUG_WATCHING} without a seq")))?;
+    daemon
+        .log
+        .wait(&test, "the catch-up pass", &|record| {
+            message_of(record) == MSG_HOTPLUG_COMPLETE
+                && number(record, "seq").is_some_and(|seq| seq >= catchup)
+        })
+        .await?;
+    require_denied(
+        &test,
+        &target,
+        HOTPLUG_PROBE,
+        "the probe before the node exists",
+    )
+    .await?;
+
+    let (from, after) = snapshot(&daemon.log);
+    run_in(&test, &helper, &mknod, "create the host node").await?;
+    wait_change_pass(&test, &daemon.log, from, after).await?;
+    wait_allowed(
+        &test,
+        &target,
+        HOTPLUG_PROBE,
+        "the probe after the node appeared",
+    )
+    .await?;
+
+    let (from, after) = snapshot(&daemon.log);
+    run_in(
+        &test,
+        &helper,
+        &["rm", node.as_str()],
+        "remove the host node",
+    )
+    .await?;
+    wait_change_pass(&test, &daemon.log, from, after).await?;
+    if let Some(problem) = wait_denied(&test, &target, HOTPLUG_PROBE, HOTPLUG_TIMEOUT).await? {
+        return Err(test.fatal(format!("the probe after the node was removed: {problem}")));
+    }
+    stop_daemon_container(&test, test.ctx(), &daemon).await;
+
+    let mknod: Vec<String> = mknod.iter().map(|&arg| arg.to_owned()).collect();
+    test.run("watch-devices=false", async move |test| {
+        watch_off_keeps_denied(&test, &image, &helper, &target, &mknod).await
+    })
+    .await;
+    Ok(())
+}
+
+/// The negative control: with `--watch-devices=false`, the node `mknod` makes on the host
+/// leaves the probe denied, and no hot-plug pass completes.
+async fn watch_off_keeps_denied(
+    test: &TestHandle,
+    image: &str,
+    helper: &str,
+    target: &str,
+    mknod: &[String],
+) -> TestResult {
+    let daemon =
+        start_daemon_container_with(test, image, Build::Rust, &["watch-devices=false"], false)
+            .await?;
+    let mknod: Vec<&str> = mknod.iter().map(String::as_str).collect();
+    run_in(test, helper, &mknod, "create the host node").await?;
+    let deadline = Instant::now() + HOTPLUG_QUIET;
+    while Instant::now() < deadline {
+        require_denied(test, target, HOTPLUG_PROBE, "the probe with the watch off").await?;
+        test.ctx()
+            .run(tokio::time::sleep(PROBE_POLL_INTERVAL))
+            .await
+            .map_err(|ended| test.fatal(format!("watching the probe: {ended}")))?;
+    }
+    let completed = daemon.log.matching(&with_msg(MSG_HOTPLUG_COMPLETE));
+    if !completed.is_empty() {
+        return Err(test.fatal(format!(
+            "{} hot-plug passes completed with the watch off",
+            completed.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The `mknod` type letter and the major and minor numbers of the node `device`.
+fn node_numbers(test: &TestHandle, device: &str) -> Result<(&'static str, String, String), Fatal> {
+    let metadata =
+        std::fs::metadata(device).map_err(|error| test.fatal(format!("stat {device}: {error}")))?;
+    let kind = if metadata.file_type().is_block_device() {
+        "b"
+    } else {
+        "c"
+    };
+    let rdev = metadata.rdev();
+    Ok((
+        kind,
+        rustix::fs::major(rdev).to_string(),
+        rustix::fs::minor(rdev).to_string(),
+    ))
+}
+
+/// A privileged helper container with the host's `/dev` bound, to make and remove nodes there.
+async fn start_dev_helper(test: &TestHandle) -> Result<String, Fatal> {
+    start_container(
+        test,
+        ContainerCreateBody {
+            image: Some(TEST_IMAGE.to_owned()),
+            cmd: Some(vec!["sleep".to_owned(), "300".to_owned()]),
+            host_config: Some(HostConfig {
+                privileged: Some(true),
+                binds: Some(vec!["/dev:/dev".to_owned()]),
+                ..HostConfig::default()
+            }),
+            ..ContainerCreateBody::default()
+        },
+    )
+    .await
+}
+
+/// Runs `command` in `container_id`, which must succeed.
+async fn run_in(test: &TestHandle, container_id: &str, command: &[&str], what: &str) -> TestResult {
+    let (exit_code, stderr) = exec_in(test, container_id, command).await?;
+    if exit_code != 0 {
+        return Err(test.fatal(format!("{what}: {command:?} exited {exit_code}: {stderr}")));
+    }
+    Ok(())
+}
+
+/// Where the log stands before a change: its record count, and the highest hot-plug `seq` it
+/// shows so far (0 if none).
+fn snapshot(log: &DaemonLog) -> (usize, i64) {
+    let highest = log
+        .records_from(0)
+        .iter()
+        .filter(|record| {
+            let message = message_of(record);
+            message == MSG_HOTPLUG_REQUESTED
+                || message == MSG_HOTPLUG_COMPLETE
+                || message == MSG_HOTPLUG_WATCHING
+        })
+        .filter_map(|record| number(record, "seq"))
+        .max()
+        .unwrap_or(0);
+    (log.count(), highest)
+}
+
+/// Whether `records` hold a change-triggered request with a `seq` above `after`, and a
+/// completion marker covering it whose reasons include `change`, in either order.
+fn change_pass_done(records: &[Record], after: i64) -> bool {
+    let requested = records
+        .iter()
+        .filter(|record| {
+            message_of(record) == MSG_HOTPLUG_REQUESTED && text(record, "reason") == "change"
+        })
+        .filter_map(|record| number(record, "seq"))
+        .filter(|seq| *seq > after)
+        .min();
+    let Some(requested) = requested else {
+        return false;
+    };
+    records.iter().any(|record| {
+        message_of(record) == MSG_HOTPLUG_COMPLETE
+            && number(record, "seq").is_some_and(|seq| seq >= requested)
+            && text(record, "reasons")
+                .split(',')
+                .any(|reason| reason == "change")
+    })
+}
+
+/// Waits until the records after position `from` show a change-triggered pass newer than
+/// `after` ([`change_pass_done`]).
+async fn wait_change_pass(
+    test: &TestHandle,
+    log: &DaemonLog,
+    from: usize,
+    after: i64,
+) -> TestResult {
+    let deadline = Instant::now() + DETECT_TIMEOUT;
+    loop {
+        if change_pass_done(&log.records_from(from), after) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(test.fatal(format!(
+                "no change-triggered hot-plug pass newer than seq {after} after the change"
+            )));
+        }
+        test.ctx()
+            .run(tokio::time::sleep(PROBE_POLL_INTERVAL))
+            .await
+            .map_err(|ended| test.fatal(format!("waiting for the hot-plug pass: {ended}")))?;
+    }
+}
+
+/// Polls until opening `device` in `container_id` succeeds, for at most [`HOTPLUG_TIMEOUT`].
+async fn wait_allowed(
+    test: &TestHandle,
+    container_id: &str,
+    device: &str,
+    what: &str,
+) -> TestResult {
+    let deadline = Instant::now() + HOTPLUG_TIMEOUT;
+    loop {
+        let (exit_code, stderr) = probe_open(test, container_id, device).await?;
+        if exit_code == 0 {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(test.fatal(format!(
+                "{what}: open {device} still fails (exit {exit_code}): {stderr}"
+            )));
+        }
+        test.ctx()
+            .run(tokio::time::sleep(PROBE_POLL_INTERVAL))
+            .await
+            .map_err(|ended| test.fatal(format!("waiting for {device} to open: {ended}")))?;
+    }
+}
+
 /// Go's `testReloadReapply`: first proves that daemon-reload wipes the device program on this
 /// host, then that the daemon puts it back. Without the wipe check a host that never wipes would
 /// pass the re-apply assertion without the daemon doing anything.
@@ -228,7 +500,7 @@ async fn reload_reapply(
     if let Err(cause) = daemon_reload(test.ctx()).await {
         return Err(reload_not_proven(test, &cause));
     }
-    if let Some(cause) = wait_denied(test, target, device).await? {
+    if let Some(cause) = wait_denied(test, target, device, WIPE_TIMEOUT).await? {
         return Err(reload_not_proven(
             test,
             &format!("daemon-reload did not wipe the device program: {cause}"),
@@ -426,23 +698,43 @@ pub async fn start_daemon_container(
     build: Build,
     flags: &[&str],
 ) -> Result<DaemonContainer, Fatal> {
+    start_daemon_container_with(test, image, build, flags, true).await
+}
+
+/// [`start_daemon_container`], with the D-Bus socket mounted only when `dbus` is set. A Rust
+/// daemon runs with the `/dev` watch off unless `flags` name `watch-devices`: 1.x had none, and
+/// its passes would add the `container processed` records the tests count.
+pub async fn start_daemon_container_with(
+    test: &TestHandle,
+    image: &str,
+    build: Build,
+    flags: &[&str],
+    dbus: bool,
+) -> Result<DaemonContainer, Fatal> {
+    let mut flags = flags.to_vec();
+    if build == Build::Rust && !flags.iter().any(|flag| flag.starts_with("watch-devices")) {
+        flags.push("watch-devices=false");
+    }
+    let mut binds = vec![
+        format!("{HOST_DOCKER_SOCKET}:/var/run/docker.sock"),
+        "/sys:/host/sys".to_owned(),
+        // Without /dev the daemon cannot stat the device node and never grants it.
+        "/dev:/dev".to_owned(),
+    ];
+    if dbus {
+        binds.push(format!("{HOST_DBUS_SOCKET}:{CONTAINER_DBUS_SOCKET}"));
+    }
     let id = start_container(
         test,
         ContainerCreateBody {
             image: Some(image.to_owned()),
-            cmd: Some(build.daemon_args(flags)),
+            cmd: Some(build.daemon_args(&flags)),
             host_config: Some(HostConfig {
                 privileged: Some(true),
                 cgroupns_mode: Some(HostConfigCgroupnsModeEnum::HOST),
                 pid_mode: Some("host".to_owned()),
                 userns_mode: Some("host".to_owned()),
-                binds: Some(vec![
-                    format!("{HOST_DOCKER_SOCKET}:/var/run/docker.sock"),
-                    "/sys:/host/sys".to_owned(),
-                    // Without /dev the daemon cannot stat the device node and never grants it.
-                    "/dev:/dev".to_owned(),
-                    format!("{HOST_DBUS_SOCKET}:{CONTAINER_DBUS_SOCKET}"),
-                ]),
+                binds: Some(binds),
                 ..HostConfig::default()
             }),
             ..ContainerCreateBody::default()
@@ -713,14 +1005,15 @@ async fn check_denied(
     Ok(None)
 }
 
-/// Go's `waitDenied`: polls until opening `device` is denied (`None`) or [`WIPE_TIMEOUT`] passes
-/// (the last problem).
+/// Go's `waitDenied`: polls until opening `device` is denied (`None`) or `within` passes (the
+/// last problem).
 async fn wait_denied(
     test: &TestHandle,
     container_id: &str,
     device: &str,
+    within: Duration,
 ) -> Result<Option<String>, Fatal> {
-    let deadline = Instant::now() + WIPE_TIMEOUT;
+    let deadline = Instant::now() + within;
     loop {
         let problem = check_denied(test, container_id, device).await?;
         if problem.is_none() || Instant::now() >= deadline {

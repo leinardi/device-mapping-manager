@@ -164,6 +164,10 @@ const TESTS: &[Test] = &[
         run: |test| Box::pin(enforce::restart_reconciles_leftover_grants(test)),
     },
     Test {
+        name: "TestEnforce_HotplugFollowsDeviceNodes",
+        run: |test| Box::pin(enforce::hotplug_follows_device_nodes(test)),
+    },
+    Test {
         name: "TestLauncher_RunsDaemonFromItsOwnImage",
         run: |test| Box::pin(launcher::runs_daemon_from_its_own_image(test)),
     },
