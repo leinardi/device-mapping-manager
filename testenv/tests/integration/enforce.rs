@@ -240,8 +240,16 @@ pub async fn hotplug_follows_device_nodes(test: TestHandle) -> TestResult {
     let dir = format!("/dev/sda-it-{}", std::process::id());
     run_in(&test, &helper, &["mkdir", &dir], "create the bind source").await?;
     let (cleanup_test, cleanup_helper, cleanup_dir) = (test.clone(), helper.clone(), dir.clone());
+    // The test's context is cancelled by the time cleanups run, so the removal runs on one that
+    // is not: a directory left under the host's /dev would outlive the run.
     test.cleanup(move || async move {
-        let _ = exec_in(&cleanup_test, &cleanup_helper, &["rm", "-rf", &cleanup_dir]).await;
+        let ctx = cleanup_test.ctx().without_cancel();
+        let command = ["rm", "-rf", cleanup_dir.as_str()];
+        if let Ok((code, stderr)) = exec_with(&cleanup_test, &ctx, &cleanup_helper, &command).await
+            && code != 0
+        {
+            cleanup_test.fatal(format!("remove {cleanup_dir}: exit {code}: {stderr}"));
+        }
     });
     let node = format!("{dir}/hot");
     let mknod = ["mknod", node.as_str(), kind, major.as_str(), minor.as_str()];
@@ -888,7 +896,16 @@ async fn exec_in(
     container_id: &str,
     command: &[&str],
 ) -> Result<(i64, String), Fatal> {
-    let ctx = test.ctx();
+    exec_with(test, test.ctx(), container_id, command).await
+}
+
+/// [`exec_in`] under `ctx`, for a cleanup, which runs after the test's context has ended.
+async fn exec_with(
+    test: &TestHandle,
+    ctx: &Context,
+    container_id: &str,
+    command: &[&str],
+) -> Result<(i64, String), Fatal> {
     let short = short_id(container_id);
     let created = with_timeout(
         ctx,
