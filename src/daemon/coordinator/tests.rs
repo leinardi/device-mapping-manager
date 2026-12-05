@@ -34,7 +34,9 @@ use super::testing::{
     FakeError, FakeReconciler, Gate, Harness, WITHIN, assert_failure_reported, base, event,
     hanging_processor, spawn_event, start_event,
 };
-use super::{Coordinator, Inspected, PROCESSED_TTL, PassOutcome, Reconciler, Settings};
+use super::{
+    Coordinator, Inspected, PROCESSED_TTL, PassOutcome, Reconciler, SWEEP_INTERVAL, Settings,
+};
 use crate::config::Runtime;
 use crate::daemon::{DOCKER_CALL_TIMEOUT, MIN_BACKOFF};
 use crate::docker::{CallContext, ErrorKind};
@@ -209,6 +211,58 @@ async fn same_generation_triggers_run_trailing_pass() {
         2,
         "the pass and one trailing pass"
     );
+}
+
+/// Requests that keep arriving while every pass runs keep a pass queued at all times, yet the
+/// retries and the lifecycle sweep that come due still run, between two passes.
+#[tokio::test(start_paused = true)]
+async fn maintenance_is_not_starved_by_continuous_passes() {
+    let harness = Harness::start(
+        FakeDocker::listing(&["c1"]),
+        Arc::new(FakeReconciler {
+            delay: Duration::from_secs(5),
+            ..FakeReconciler::default()
+        }),
+    );
+    let coordinator = Arc::clone(&harness.coordinator);
+    let started = Instant::now();
+
+    // A pending container outside the list, due for its retry after MIN_BACKOFF.
+    coordinator.request(1);
+    let key = coordinator.current();
+    coordinator.settle("p", key, Some(&FakeError::Failed));
+
+    let requester = Arc::clone(&coordinator);
+    let requests = tokio::spawn(async move {
+        loop {
+            requester.request(1);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+
+    // Each pass reconciles c1 for 5 s while a request arrives every second, so a request is
+    // queued whenever a pass ends: maintenance can only run between two passes.
+    eventually("the sweep and the retry", WITHIN, || {
+        harness.reconciler.sweeps.load(Ordering::SeqCst) > 0
+            && harness.seen().iter().any(|id| id == "p")
+    })
+    .await;
+    assert!(
+        started.elapsed() >= SWEEP_INTERVAL,
+        "the sweep ran before it was due"
+    );
+    assert!(
+        harness.docker.list_calls() >= 5,
+        "passes stopped: {} lists",
+        harness.docker.list_calls()
+    );
+    let lists = harness.docker.list_calls();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(
+        harness.docker.list_calls() > lists,
+        "the passes stopped after the maintenance"
+    );
+    requests.abort();
 }
 
 /// Go: `TestPublishAndReconcile_VisitsRunningContainers`. A `SIGHUP` publication reaches every

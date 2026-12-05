@@ -46,7 +46,7 @@ use jiff::Timestamp;
 use service_kit::tokio_util::sync::CancellationToken;
 use service_kit::tokio_util::task::TaskTracker;
 use tokio::sync::Notify;
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::Instant;
 
 use super::{MAX_BACKOFF, MIN_BACKOFF};
 use crate::docker::types::{ContainerSummary, Event};
@@ -316,16 +316,25 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
         }
     }
 
-    /// Executes passes and retries until `context` is done.
+    /// Executes passes and retries until `context` is done. The retries, the prune of the
+    /// processed map and the lifecycle sweep that came due also run between two passes, so a
+    /// steady stream of requests cannot starve them.
     pub async fn run(self: &Arc<Self>, context: &CallContext) {
         let mut list_backoff = MIN_BACKOFF;
         let mut list_retry: Option<Instant> = None;
         let mut prune: Option<Instant> = None;
-        // A ticker's first tick is one interval away, and a missed tick is dropped, as Go's is.
-        let mut sweep = tokio::time::interval_at(Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
-        sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // The first sweep is one interval away, and a missed one is dropped, as Go's ticker's is.
+        let mut next_sweep = Instant::now() + SWEEP_INTERVAL;
 
         loop {
+            if context.err().is_some() {
+                return;
+            }
+
+            // Between two passes too: requests that keep arriving while each pass runs would
+            // otherwise starve the retries, the prune and the sweep.
+            self.run_due_maintenance(context, &mut prune, &mut next_sweep)
+                .await;
             if context.err().is_some() {
                 return;
             }
@@ -355,13 +364,35 @@ impl<D: ContainerLister, R: Reconciler> Coordinator<D, R> {
                     list_retry = None;
                     self.redo();
                 }
-                () = sleep_until(retry) => self.retry_due(context).await,
-                () = sleep_until(prune) => {
-                    prune = None;
-                    self.prune_processed();
-                }
-                _ = sweep.tick() => self.run_sweep().await,
+                // The maintenance at the top of the loop runs what came due.
+                () = sleep_until(retry) => {}
+                () = sleep_until(prune) => {}
+                () = tokio::time::sleep_until(next_sweep) => {}
             }
+        }
+    }
+
+    /// Runs, without waiting for anything, the maintenance whose deadline has passed: the due
+    /// retries, the prune of the processed map and the lifecycle sweep, in that order. A sweep
+    /// that ran is next due one interval later, so missed sweeps are skipped.
+    async fn run_due_maintenance(
+        self: &Arc<Self>,
+        context: &CallContext,
+        prune: &mut Option<Instant>,
+        next_sweep: &mut Instant,
+    ) {
+        let now = Instant::now();
+        if self.next_due().is_some_and(|due| due <= now) {
+            self.retry_due(context).await;
+        }
+        *prune = self.arm_prune(*prune);
+        if prune.is_some_and(|deadline| deadline <= now) {
+            *prune = None;
+            self.prune_processed();
+        }
+        if *next_sweep <= now {
+            self.run_sweep().await;
+            *next_sweep = now + SWEEP_INTERVAL;
         }
     }
 

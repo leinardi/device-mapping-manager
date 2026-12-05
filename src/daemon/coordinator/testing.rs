@@ -89,6 +89,8 @@ pub(crate) struct FakeReconciler {
     pub(crate) fail: Mutex<BTreeMap<String, usize>>,
     /// Holds the first reconcile.
     pub(crate) gate: Option<Gate>,
+    /// How long every reconcile takes, in tokio time.
+    pub(crate) delay: Duration,
     pub(crate) terminated: Mutex<Vec<String>>,
     /// Holds every termination.
     pub(crate) terminate_gate: Option<Gate>,
@@ -154,6 +156,9 @@ impl Reconciler for Arc<FakeReconciler> {
         };
         if first && let Some(gate) = &self.gate {
             gate.pass().await;
+        }
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
         }
         if failing {
             return Err(FakeError::Failed);
