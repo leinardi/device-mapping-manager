@@ -23,5 +23,32 @@ the denies you rely on against kernel names, for example `/dev/sd*` and
 `/dev/nvme*`. Allow globs are always checked against the kernel name and the
 node a name resolves to, so an alias alone never grants a device.
 
+## Docker API access
+
+The launcher and the daemon both reach Docker through the socket mounted into
+them. These are the requests the code sends; both negotiate the API version
+first with `GET /version`.
+
+- **The daemon** only reads: `GET /_ping`, `GET /containers/json` (the running
+  containers), `GET /containers/{id}/json` (inspect) and `GET /events`. Its
+  Docker client has no write call, and the repository's meta-tests keep every
+  Engine write inside the launcher's code.
+- **The launcher** inspects its own container to find its image, lists the
+  containers named `swarm-device-access`, and inspects launcher containers to
+  decide who owns a daemon. It then creates, attaches to, waits on, starts,
+  stops and removes the daemon container it manages. Before it creates one, it
+  removes a stale daemon of that name only when the stale container's labels
+  allow it: a daemon whose owner label names a launcher that is gone or
+  stopped, or this same launcher container (a restart), or a container whose
+  image-title label matches the daemon of the old `sh` wrapper. These checks
+  read a name and labels, which anyone able to create containers can set; any
+  other container of that name is refused, not removed.
+
+This is what the code sends, not a limit Docker enforces. An unrestricted
+Docker socket confers full API access, and a `:ro` bind mount does not
+restrict the HTTP methods that go through it; an Engine authorization plugin
+can still limit requests. Without one, the socket alone makes the launcher
+host-root equivalent, as well as the daemon.
+
 See [SECURITY.md](https://github.com/leinardi/swarm-device-access/blob/master/SECURITY.md) for the
 threat model and disclosure policy.

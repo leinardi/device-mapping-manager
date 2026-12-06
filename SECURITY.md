@@ -4,7 +4,11 @@
 
 `swarm-device-access` is a privileged Linux daemon that:
 
-- Connects to the host Docker socket (`/var/run/docker.sock`) and subscribes to container events.
+- Connects to the host Docker socket (`/var/run/docker.sock`) and only reads from it: the API
+  version, ping, list, inspect and container events. The unprivileged launcher that creates it
+  writes only the daemon container it manages, and removes a stale container of that name when
+  the checks in [Docker API access](docs/security.md#docker-api-access) allow it; that section
+  lists the requests each sends.
 - Reads `/proc/<pid>/{cgroup,mountinfo}` for every starting container.
 - Writes eBPF `BPF_CGROUP_DEVICE` programs into the host cgroup v2 hierarchy, or writes to
   `devices.allow` and `devices.deny` on cgroup v1 hosts.
