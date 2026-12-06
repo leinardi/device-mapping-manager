@@ -37,12 +37,18 @@ first with `GET /version`.
   containers named `swarm-device-access`, and inspects launcher containers to
   decide who owns a daemon. It then creates, attaches to, waits on, starts,
   stops and removes the daemon container it manages. Before it creates one, it
-  removes a stale daemon of that name only when the stale container's labels
-  allow it: a daemon whose owner label names a launcher that is gone or
-  stopped, or this same launcher container (a restart), or a container whose
-  image-title label matches the daemon of the old `sh` wrapper. These checks
-  read a name and labels, which anyone able to create containers can set; any
-  other container of that name is refused, not removed.
+  removes a stale container of that name only when its labels allow it:
+  - with the daemon role label, when its owner label names this same launcher
+    container (a restart), or names a container that is gone or not running.
+    The launcher checks only whether that container runs, not that it is a
+    launcher: the owner label can name any container ID. A daemon-role
+    container without an owner label is refused;
+  - without the daemon role label, only when its image-title label matches the
+    daemon of the old `sh` wrapper.
+
+  These checks read a name and labels, which anyone able to create containers
+  can set. Any other container of that name is refused, not removed, and the
+  launcher stops before creating its daemon.
 
 This is what the code sends, not a limit Docker enforces. An unrestricted
 Docker socket confers full API access, and a `:ro` bind mount does not

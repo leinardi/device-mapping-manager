@@ -78,7 +78,7 @@ devices need one of those as well:
 | GPU render node (VAAPI, Quick Sync) | `/dev/dri` | `/dev/dri/renderD*` | A process that does not run as root needs the group that owns the node |
 | Webcam | `/dev/video0` | `/dev/video*` | A process that does not run as root needs the group that owns the node |
 | USB devices (`libusb`) | `/dev/bus/usb` | `/dev/bus/usb/*/*` (one `*` per level, see [Container Labels](labels.md)) | A process that does not run as root needs write access to the node, which is often root's only; see [above](#devices-that-appear-after-the-container-starts) for replugging |
-| TUN (VPN) | `/dev/net/tun` | No label needed | `NET_ADMIN` to create the interface |
+| TUN (VPN) | `/dev/net/tun` | `/dev/net/tun` (often not needed, see TUN below) | `NET_ADMIN` to create the interface |
 | FUSE | `/dev/fuse` | See [FUSE](#fuse) | See [FUSE](#fuse) |
 
 The `card*` nodes in `/dev/dri` can belong to another group than the render
@@ -111,14 +111,19 @@ and `libusb` opens them read-write, so a process that does not run as root
 gets `Permission denied` until a udev rule on the host gives the node a group
 (or a mode) it can use; then pass that group as above.
 
-**TUN.** Docker's default device rules already let every container open
-`/dev/net/tun`, so a VPN needs only the mount and `NET_ADMIN`, which
-`docker stack deploy` accepts:
+**TUN.** With most runc releases Docker's default device rules already let
+every container open `/dev/net/tun`, so a VPN needs only the mount and
+`NET_ADMIN`. runc 1.2.0 to 1.2.3 dropped that default rule (1.2.4 restored it);
+the opt-in label below lets the daemon grant the node either way. All of it is
+accepted by `docker stack deploy`:
 
 ```yaml
 services:
   vpn:
     image: your/vpn-image
+    labels:
+      swarm-device-access.enable: "true"
+      swarm-device-access.device-allow: "/dev/net/tun"
     cap_add:
       - NET_ADMIN
     volumes:
