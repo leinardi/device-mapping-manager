@@ -38,7 +38,8 @@ Globs are case-sensitive, and `*`, `?` and classes never match a `/` (the
 spellings Go 1.x read differently are refused, see
 [Q17](migration.md)):
 `/dev/bus/usb/*` matches the bus directories `/dev/bus/usb/001`, not the device
-node `/dev/bus/usb/001/002`. Write one `*` per level, e.g. `/dev/bus/usb/*/*`.
+node `/dev/bus/usb/001/002`. Write one `*` per level, e.g. `/dev/bus/usb/*/*`: there
+is no recursive `**`, and a glob that contains it is refused.
 Every glob, in flags, the config file and labels, must be an absolute, clean
 path under `/dev/` (no relative pattern, `..`, `//` or trailing `/`); anything
 else is rejected at startup or reload, and in a label it makes the container
