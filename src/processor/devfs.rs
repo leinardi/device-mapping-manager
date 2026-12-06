@@ -210,8 +210,27 @@ const OPENAT2_ATTEMPTS: usize = 8;
 /// The `openat2` system call, the seam under [`RealDevFs`]'s lookups.
 type Openat2Fn = fn(BorrowedFd<'_>, &str, OFlags, Mode, ResolveFlags) -> Result<OwnedFd, Errno>;
 
+/// Calls `openat2` (the real one or a test's) for `rel` beneath `dir`, trying again while
+/// the kernel answers `EAGAIN` or `EINTR`, up to [`OPENAT2_ATTEMPTS`] attempts in all; then
+/// the last errno is the error. The device resolution and the hot-plug watcher share it.
+pub(crate) fn openat2_retrying(
+    openat2: impl Fn(BorrowedFd<'_>, &str, OFlags, Mode, ResolveFlags) -> Result<OwnedFd, Errno>,
+    dir: BorrowedFd<'_>,
+    rel: &str,
+    flags: OFlags,
+    resolve: ResolveFlags,
+) -> Result<OwnedFd, Errno> {
+    let mut attempt = 1;
+    loop {
+        match openat2(dir, rel, flags, Mode::empty(), resolve) {
+            Err(Errno::AGAIN | Errno::INTR) if attempt < OPENAT2_ATTEMPTS => attempt += 1,
+            result => return result,
+        }
+    }
+}
+
 /// The real `openat2`.
-fn sys_openat2(
+pub(crate) fn sys_openat2(
     dir: BorrowedFd<'_>,
     path: &str,
     flags: OFlags,
@@ -265,21 +284,14 @@ impl RealDevFs {
     /// kernel answers with `EAGAIN` or `EINTR` is tried again, up to [`OPENAT2_ATTEMPTS`] times
     /// in all, before its errno is the error.
     fn openat2(&self, rel: &str, flags: OFlags) -> Result<OwnedFd, SysError> {
-        let mut attempt = 1;
-        loop {
-            match (self.openat2)(
-                self.fd.as_fd(),
-                rel,
-                OFlags::PATH | OFlags::CLOEXEC | flags,
-                Mode::empty(),
-                ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
-            ) {
-                Err(Errno::AGAIN | Errno::INTR) if attempt < OPENAT2_ATTEMPTS => attempt += 1,
-                result => {
-                    return result.map_err(|errno| SysError::new(format!("openat2 {rel}"), errno));
-                }
-            }
-        }
+        openat2_retrying(
+            self.openat2,
+            self.fd.as_fd(),
+            rel,
+            OFlags::PATH | OFlags::CLOEXEC | flags,
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|errno| SysError::new(format!("openat2 {rel}"), errno))
     }
 }
 

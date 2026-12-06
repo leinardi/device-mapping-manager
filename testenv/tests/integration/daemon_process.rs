@@ -57,6 +57,12 @@ pub const MSG_WATCHER_UNAVAILABLE: &str =
     "systemd reload handling unavailable; retrying in the background";
 /// Logged once per reconcile request, with its epoch.
 pub const MSG_REQUEST_DONE: &str = "config reload complete";
+/// The `/dev` watch is established, with the `seq` of its catch-up request.
+pub const MSG_HOTPLUG_WATCHING: &str = "watching /dev for device hot-plug";
+/// A hot-plug pass was requested (debug), with its `seq` and `reason`.
+pub const MSG_HOTPLUG_REQUESTED: &str = "device hot-plug pass requested";
+/// Every container listed after request `seq` has settled, with the `reasons` it covers.
+pub const MSG_HOTPLUG_COMPLETE: &str = "device hot-plug pass complete";
 
 /// One JSON log line of the daemon.
 pub type Record = Map<String, Value>;
@@ -161,6 +167,26 @@ impl DaemonLog {
             .filter(|record| matcher(record))
             .cloned()
             .collect()
+    }
+
+    /// How many records the log holds so far: a position to read on from.
+    pub fn count(&self) -> usize {
+        self.shared
+            .records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// The records from position `start` on.
+    pub fn records_from(&self, start: usize) -> Vec<Record> {
+        self.shared
+            .records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(start..)
+            .map(<[Record]>::to_vec)
+            .unwrap_or_default()
     }
 
     /// Everything the sources wrote so far.
@@ -345,16 +371,21 @@ fn pump(mut pipe: impl AsyncRead + Unpin + Send + 'static, mut feed: Feed) {
     });
 }
 
-/// Go's `launchDaemon`: starts the binary under test with JSON debug logging plus `flags`, waits
-/// until it is ready ([`DaemonLog::wait_ready`]) and returns its log. The process is killed when
-/// the test ends.
+/// Go's `launchDaemon`: starts the binary under test with JSON debug logging, the `/dev` watch
+/// off (1.x had none, and its passes would add records the tests count) and `flags`, which may
+/// turn it back on; waits until it is ready ([`DaemonLog::wait_ready`]) and returns its log. The
+/// process is killed when the test ends.
 #[expect(
     clippy::disallowed_methods,
     reason = "the suite runs the built daemon as a host process"
 )]
 pub async fn launch_daemon(test: &TestHandle, flags: &[&str]) -> Result<Arc<DaemonLog>, Fatal> {
     let mut child = Command::new(&suite().binary)
-        .args(["--log-format=json", "--log-level=debug"])
+        .args([
+            "--log-format=json",
+            "--log-level=debug",
+            "--watch-devices=false",
+        ])
         .args(flags)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

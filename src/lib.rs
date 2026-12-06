@@ -26,6 +26,7 @@ pub mod cli;
 pub mod config;
 pub mod daemon;
 pub mod docker;
+pub mod hotplug;
 pub mod launcher;
 mod lexpath;
 pub mod logging;

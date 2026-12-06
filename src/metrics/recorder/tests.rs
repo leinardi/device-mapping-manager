@@ -112,12 +112,14 @@ fn noop_records_nothing() {
     recorder.set_last_event(Timestamp::UNIX_EPOCH);
     recorder.set_pending_containers(1);
     recorder.set_reload_incomplete(true);
+    recorder.inc_hotplug_pass();
     let scrape = Scrape::of(&recorder);
     assert!(scrape.samples.is_empty() && scrape.types.is_empty());
     assert!(scrape.ended);
 }
 
-/// The inventory: the `sda_` families are the committed list, no more and no fewer, each with
+/// The inventory: the `sda_` families are the committed lists (the 1.x one and the Rust-only
+/// one), no more and no fewer, each with
 /// its type, its label names and its help text, and nothing of promhttp's or Go's runtime.
 #[test]
 fn the_sda_inventory_is_the_golden_s() {
@@ -142,12 +144,19 @@ fn the_sda_inventory_is_the_golden_s() {
         ));
     }
     got.sort();
-    let want: Vec<String> = String::from_utf8(testdata("metrics-inventory.tsv"))
-        .expect("text")
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.is_empty())
-        .map(str::to_owned)
+    // The 1.x families, unchanged, and the Rust-only ones listed apart.
+    let mut want: Vec<String> = ["metrics-inventory.tsv", "metrics-rust-only.tsv"]
+        .into_iter()
+        .flat_map(|file| {
+            String::from_utf8(testdata(file))
+                .expect("text")
+                .lines()
+                .filter(|line| !line.starts_with('#') && !line.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
         .collect();
+    want.sort();
     assert_eq!(got, want);
     for family in scrape.types.keys() {
         assert!(
@@ -237,7 +246,13 @@ fn the_values_are_the_golden_s() {
         .iter()
         .filter(|sample| sample.name.starts_with("sda_") && !sample.name.ends_with("_bucket"))
         .count();
-    assert_eq!(others, 22, "{:?}", scrape.samples);
+    // The 1.x daemon's 22 and sda_hotplug_passes_total, which the sequence leaves at 0.
+    assert_eq!(others, 23, "{:?}", scrape.samples);
+    near(
+        scrape.value("sda_hotplug_passes_total", &[]),
+        0.0,
+        "hot-plug passes",
+    );
 }
 
 /// Buckets: the bounds are the Go client's `DefBuckets`, spelled here independently of the
@@ -322,6 +337,7 @@ fn unlabelled_families_start_at_zero_and_a_zero_count_creates_the_series() {
         "sda_reconcile_pending_containers",
         "sda_reload_incomplete",
         "sda_apply_duration_seconds_count",
+        "sda_hotplug_passes_total",
     ] {
         near(scrape.value(name, &[]), 0.0, name);
     }
@@ -477,6 +493,7 @@ fn clones_share_the_families() {
     clone.add_device_files_discovered(3);
     clone.set_pending_containers(7);
     clone.set_reload_incomplete(true);
+    clone.inc_hotplug_pass();
     let scrape = Scrape::of(&recorder);
     near(
         scrape.value("sda_events_total", &[("event", "die")]),
@@ -520,6 +537,11 @@ fn clones_share_the_families() {
         scrape.value("sda_reload_incomplete", &[]),
         1.0,
         "incomplete",
+    );
+    near(
+        scrape.value("sda_hotplug_passes_total", &[]),
+        1.0,
+        "hot-plug passes",
     );
 }
 
@@ -617,14 +639,24 @@ fn canonical_scrape(body: &str) -> String {
     out
 }
 
+/// The lines of the Rust-only family `sda_hotplug_passes` after the sequence, which leaves it at 0.
+const HOTPLUG_LINES: &str = "# HELP sda_hotplug_passes Reconciliation passes requested after device nodes changed under /dev.
+# TYPE sda_hotplug_passes counter
+sda_hotplug_passes_total 0
+";
+
 /// A scrape after Go's `recorderSequence` is byte for byte the committed golden (in the
 /// canonical form above), taken before the move to rust-common v4.0.0 and prometheus-client 0.26:
 /// the names, help texts, label escaping, value formatting and `# EOF` do not move with them.
+/// The golden stays the 1.x families' scrape: the Rust-only family's lines, checked here byte for
+/// byte, are taken out before the comparison.
 #[test]
 fn the_scrape_is_the_golden_byte_for_byte() {
     let recorder = Recorder::new();
     recorder_sequence(&recorder);
     let body = String::from_utf8(recorder.exposition().body).expect("text");
+    let canonical = canonical_scrape(&body);
+    assert_eq!(canonical.matches(HOTPLUG_LINES).count(), 1, "{canonical}");
     let want = String::from_utf8(testdata("scrape.golden")).expect("golden");
-    assert_eq!(canonical_scrape(&body), want);
+    assert_eq!(canonical.replacen(HOTPLUG_LINES, "", 1), want);
 }

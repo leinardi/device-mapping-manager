@@ -12,7 +12,12 @@ The integration suite has three parts:
 - **The enforcement tests** run the daemon image for real. They check that an opted-in container
   can open a bind-mounted device only after the daemon attached its BPF program, that an
   unlabelled container still cannot, and that the rule comes back after `systemctl daemon-reload`.
-  `TestLauncher_RunsDaemonFromItsOwnImage` runs the image in launch mode. They are guarded by
+  `TestEnforce_HotplugFollowsDeviceNodes` creates and removes a device node under a `/dev`
+  directory an opted-in container binds, through a privileged helper container, and checks that
+  the daemon's `/dev` watch grants and then revokes it with no container restart, and that
+  `--watch-devices=false` does not. Every other test runs the Rust daemon with
+  `--watch-devices=false`, since 1.x had no watch and its passes would add the records those tests
+  count. `TestLauncher_RunsDaemonFromItsOwnImage` runs the image in launch mode. They are guarded by
   `SDA_IT_ENFORCE=1` and skip without it.
 - **The upgrade and rollback gate** (`TestUpgrade_GoToRustAndBack`, also behind
   `SDA_IT_ENFORCE=1`) runs the last 1.x Go daemon and the Rust daemon on one container, described
@@ -58,11 +63,13 @@ Prerequisites for the enforcement tests:
 - passwordless `sudo` for `sudo -n systemctl daemon-reload` (reload subtest) and for the gate's
   `sudo -n <binary> --dump-device-programs <pid>`;
 - the device node `/dev/loop-control`, or `/dev/loop0` as a fallback;
+- a writable host `/dev` (devtmpfs) for the hot-plug test's `/dev/sda-it-<pid>` directory, which
+  it removes when it ends;
 - a Docker login to `dhi.io`, whose base images the daemon image is built from.
 
-**Safety.** The enforcement tests attach BPF programs to their own test containers and run
-`systemctl daemon-reload` on the host. Only run them on a throwaway or trusted host, such as a CI
-runner or a disposable VM.
+**Safety.** The enforcement tests attach BPF programs to their own test containers, run
+`systemctl daemon-reload` on the host and create device nodes under the host's `/dev`. Only run
+them on a throwaway or trusted host, such as a CI runner or a disposable VM.
 
 Every container the suite creates carries the `swarm-device-access-it.envid` label. Each run
 prints a one-line cleanup command for its own containers; after a killed run,

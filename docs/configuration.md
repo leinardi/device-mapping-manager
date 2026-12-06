@@ -9,6 +9,7 @@ value is set in both places, the CLI flag wins.
 | `--log-format` | `text` | `text`, `json` |
 | `--log-time` | `false` | Include timestamps in log lines (RFC 3339, UTC). Fixed at startup: a reload that changes it is logged and ignored |
 | `--docker-socket` | `/var/run/docker.sock` | Path to the Docker daemon's UNIX socket |
+| `--watch-devices` | `true` | Watch the devtmpfs at `/dev` with inotify (not the other filesystems mounted under it) and reconcile every container when device nodes are added or removed there, so a device plugged in later under a `/dev` bind mount is granted (or revoked) by the same policy without a container restart. `--watch-devices=false` turns it off. Fixed at startup: a reload that changes it is logged and ignored. See [Device hot-plug](architecture.md#device-hot-plug) |
 | `--dry-run` | `false` | Log the device set each container would get, without reading its `/proc` entry or its cgroup and without writing anything. Not a cleanup path: grants left by a previous live run stay, and a reload can turn it off but not on (see [Config File](#config-file)) |
 | `--policy-mode` | `opt-in` | `opt-in`: only `enable=true` containers. `all`: unless `enable=false`. |
 | `--device-allow` | `""` | Glob for `/dev/...` paths to allow, one glob per flag; repeat the flag for more (not comma-split, unlike the labels). Empty means allow all. |
@@ -31,12 +32,13 @@ All CLI flags can be represented in YAML and loaded with `--config`. See
 for an example.
 
 The file is checked strictly: an unknown key (for example `device_deny` for `device-deny`), a second
-YAML document, a YAML merge key (`<<`) or a value of the wrong type is an error. `dry-run` and
-`log-time` must be YAML booleans (`true`, `True`, `TRUE`, `false`, `False`, `FALSE`; not `"yes"`);
-`policy-mode`, `log-format`, `log-level` and `docker-socket` must be non-empty strings;
-`metrics-addr` must be a string, and an empty one disables the listener; `debug-addr` must be empty;
-`device-allow` and `device-deny` must be lists of non-empty strings. An explicit `null` (also
-through an alias) is an error, never a silent "not set": leave a key out to keep the flag's value.
+YAML document, a YAML merge key (`<<`) or a value of the wrong type is an error. `dry-run`,
+`log-time` and `watch-devices` must be YAML booleans (`true`, `True`, `TRUE`, `false`, `False`,
+`FALSE`; not `"yes"`); `policy-mode`, `log-format`, `log-level` and `docker-socket` must be
+non-empty strings; `metrics-addr` must be a string, and an empty one disables the listener;
+`debug-addr` must be empty; `device-allow` and `device-deny` must be lists of non-empty strings.
+An explicit `null` (also through an alias) is an error, never a silent "not set": leave a key out
+to keep the flag's value.
 
 Send `SIGHUP` to reload the config file without restarting the daemon:
 
@@ -53,8 +55,8 @@ new file and rename it over the old one would leave a single-file mount on the
 old content, and the reload would silently apply that.
 
 Some settings are only read at startup and still require a restart:
-`docker-socket` and `metrics-addr`. A reload that changes one of them logs
-that it was ignored and applies the rest.
+`docker-socket`, `metrics-addr`, `log-time` and `watch-devices`. A reload that
+changes one of them logs that it was ignored and applies the rest.
 
 A reload computes every setting afresh from the command line, the file and the
 defaults, in that order: a key removed from the file falls back to the flag

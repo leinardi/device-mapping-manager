@@ -125,6 +125,21 @@ pub struct Args {
 
     #[arg(
         long,
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value = "true",
+        default_missing_value = "true",
+        value_parser = clap::value_parser!(bool),
+        value_name = "BOOL",
+        hide_default_value = true,
+        help = "Watch /dev and reconcile when device nodes are added or removed (default true; \
+                --watch-devices=false to turn off)"
+    )]
+    pub watch_devices: bool,
+
+    #[arg(
+        long,
         default_value = "opt-in",
         allow_hyphen_values = true,
         value_name = "string",
@@ -204,7 +219,7 @@ const VALUE_FLAGS: [&str; 9] = [
 ];
 
 /// The daemon's flags that take no separate value.
-const BOOL_FLAGS: [&str; 3] = ["log-time", "dry-run", "help"];
+const BOOL_FLAGS: [&str; 4] = ["log-time", "dry-run", "watch-devices", "help"];
 
 /// The launcher's flags.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]

@@ -45,18 +45,26 @@ grants nothing (see [Container Labels](labels.md)).
 
 ## Devices that appear after the container starts
 
-The daemon walks a container's device mounts when it starts and on each later
-pass (a `SIGHUP`, a daemon restart, a `systemctl daemon-reload`); it does not
-watch for devices plugged in between. Tracked in
-[#41](https://github.com/leinardi/swarm-device-access/issues/41). Until then:
+The daemon watches `/dev` for device nodes being added or removed
+(`--watch-devices`, on by default) and reconciles every container after a
+change, usually within 2 seconds. A device plugged in after the container
+started is granted, and one that is unplugged is revoked, by the same policy
+and labels as at startup (see [Device hot-plug](architecture.md#device-hot-plug)).
+What the container can reach still depends on its mounts:
 
+- A directory mount (`/dev/bus/usb`, `/dev/dri`) shows new nodes inside the
+  container, and the daemon grants them, even when the device comes back under
+  a new name or number (`/dev/bus/usb/003/005` replugged as `003/015`). Write
+  the allow glob against the children (`/dev/bus/usb/*/*`).
 - A mount of a single node or alias (`/dev/zigbee`) is fixed when the container
-  starts: Docker resolves it then. If the device is unplugged and plugged back,
-  restart the task.
-- A directory mount (`/dev/bus/usb`) shows new nodes inside the container, but
-  they are not granted until the next pass. Restart the task, or trigger a pass
-  for every container on that node with
-  `docker kill -s HUP swarm-device-access`; it works without a config file.
+  starts: Docker resolves it then. If the device comes back as another node
+  (`/dev/ttyUSB1` instead of `/dev/ttyUSB0`), the container does not see it:
+  restart the task, or mount the directory that holds the node instead.
+
+With `--watch-devices=false`, a new node is granted only at the next pass (a
+`SIGHUP`, a daemon restart, a `systemctl daemon-reload` or the container's own
+restart). Restart the task, or trigger a pass for every container on that node
+with `docker kill -s HUP swarm-device-access`; it works without a config file.
 
 ## FUSE
 

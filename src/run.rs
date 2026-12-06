@@ -190,6 +190,8 @@ where
         clock: Arc::clone(&clock),
     });
 
+    // Read before the reloader takes the settings: the watch is fixed at startup.
+    let watch_devices = effective.watch_devices;
     tokio::spawn(settings::watch_sighup(
         root.cancellation(),
         hangups,
@@ -205,6 +207,7 @@ where
             readiness,
             call_timeout: DOCKER_CALL_TIMEOUT,
             clock,
+            watch_devices,
         },
     );
     let budget = async {

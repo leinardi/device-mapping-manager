@@ -182,7 +182,7 @@ impl fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 /// The schema's keys, their shapes and their field indices.
-pub(super) const KEYS: [(&str, Shape); 10] = [
+pub(super) const KEYS: [(&str, Shape); 11] = [
     ("log-format", Shape::NonEmptyString),
     ("log-level", Shape::NonEmptyString),
     ("log-time", Shape::Bool),
@@ -193,6 +193,7 @@ pub(super) const KEYS: [(&str, Shape); 10] = [
     ("device-deny", Shape::NonEmptyStringList),
     ("metrics-addr", Shape::String),
     ("debug-addr", Shape::String),
+    ("watch-devices", Shape::Bool),
 ];
 
 /// The Go type name the decode errors give the schema.
@@ -1016,7 +1017,8 @@ impl FileSchema {
             6 => Target::List(&mut self.device_allow),
             7 => Target::List(&mut self.device_deny),
             8 => Target::String(&mut self.metrics_addr),
-            _ => Target::String(&mut self.debug_addr),
+            9 => Target::String(&mut self.debug_addr),
+            _ => Target::OptionalBool(&mut self.watch_devices),
         }
     }
 }
@@ -1074,3 +1076,6 @@ fn excessive_aliasing(alias_count: u64, decode_count: u64) -> bool {
     };
     aliases / decodes > allowed
 }
+
+#[cfg(test)]
+mod tests;

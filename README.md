@@ -39,6 +39,8 @@ Version 2.0 is a Rust rewrite of the 1.x Go daemon; the differences are listed i
   each device by its real name, deny wins, and a label can only narrow the policy.
 - **Rules that stay applied:** a startup pass over running containers, Docker events with
   reconnect, and, with `--dbus`, rules reapplied after `systemctl daemon-reload`.
+- **Device hot-plug:** a device plugged in or removed under a mounted `/dev` directory is granted
+  or revoked within seconds, without restarting the container.
 - **One global Swarm service:** an unprivileged launcher creates the privileged daemon from its own
   image ID, so service updates and rollbacks move the daemon with it.
 
