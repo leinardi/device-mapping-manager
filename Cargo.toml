@@ -124,7 +124,7 @@ glob = "0.3.3"
 docker-client = { workspace = true, features = ["attach"] }
 # The create body: the launcher's daemon spec (Go's JSON, built by hand) decoded into bollard's
 # model, which docker-client re-exports.
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # The derives of the cgroup types.
 serde = { version = "1.0.229", features = ["derive"] }
 # The cgroup directory descriptor and the openat, fstat and open calls on it, getrandom for the
